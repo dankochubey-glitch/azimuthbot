@@ -8,7 +8,7 @@ import httpx
 from bs4 import BeautifulSoup
 
 BASE_URL = "https://links.azimuth.ru"
-WORKPLAN_URL = f"{BASE_URL}/workplan/sm-46"
+DEFAULT_WORKPLAN_URL = f"{BASE_URL}/workplan/sm-46"
 DETAILS_URL = f"{BASE_URL}/workplan/view-1/ajax-1"
 
 
@@ -20,6 +20,7 @@ class SkyLCParser:
     def __init__(self, username: str, password: str):
         self.username = username
         self.password = password
+        self.workplan_url: Optional[str] = None
         self.client = httpx.AsyncClient(
             timeout=30.0,
             follow_redirects=True,
@@ -42,6 +43,7 @@ class SkyLCParser:
         soup = BeautifulSoup(resp.text, "html.parser")
         form = soup.find("form", {"name": "login"})
         if not form:
+            await self._resolve_workplan_url()
             return
 
         payload: Dict[str, str] = {}
@@ -62,20 +64,40 @@ class SkyLCParser:
         post_resp.raise_for_status()
 
         if 'name="login"' in post_resp.text and 'id="form_login"' in post_resp.text:
-            raise SkyLCAuthError("Ошибка авторизации в SkyLC: проверьте логин и пароль.")
+            raise SkyLCAuthError("Неверный логин или пароль от SkyLC.")
+
+        if "/workplan" in str(post_resp.url):
+            self.workplan_url = str(post_resp.url).split("?")[0]
+        else:
+            await self._resolve_workplan_url()
+
+    async def _resolve_workplan_url(self) -> str:
+        if self.workplan_url:
+            return self.workplan_url
+        try:
+            resp = await self.client.get(f"{BASE_URL}/workplan/")
+            if resp.status_code == 200 and "/workplan" in str(resp.url):
+                self.workplan_url = str(resp.url).split("?")[0]
+                return self.workplan_url
+        except Exception:
+            pass
+        self.workplan_url = DEFAULT_WORKPLAN_URL
+        return self.workplan_url
 
     async def _fetch_month_html(self, target_date: date) -> str:
+        target_url = await self._resolve_workplan_url()
         date_str = target_date.strftime("01.%m.%Y")
         data = {
             "dateFrom": date_str,
             "time_type": "LOC",
         }
-        resp = await self.client.post(WORKPLAN_URL, data=data)
+        resp = await self.client.post(target_url, data=data)
         resp.raise_for_status()
 
         if 'id="form_login"' in resp.text or 'name="username"' in resp.text:
             await self.login()
-            resp = await self.client.post(WORKPLAN_URL, data=data)
+            target_url = await self._resolve_workplan_url()
+            resp = await self.client.post(target_url, data=data)
             resp.raise_for_status()
 
         return resp.text
@@ -140,7 +162,6 @@ class SkyLCParser:
                 event["flight_minutes"] = flight_mins
                 event["ground_minutes"] = ground_mins
             except Exception:
-                # Если детализация временно недоступна, карточка всё равно отрисуется по общим часам
                 pass
 
     @staticmethod
@@ -203,6 +224,7 @@ class SkyLCParser:
             "uid": uid,
             "plan_type": plan_type,
             "plan_id": plan_id,
+            "tab_no": str(raw.get("tab_no") or ""),
             "id_para": raw.get("id_para"),
             "min_para_date_local": raw.get("min_para_date_local"),
             "plan_date": raw.get("plan_date") or "",
@@ -239,7 +261,6 @@ class SkyLCParser:
                 norm = self._normalize_item(raw, asterisk_ids)
                 events[norm["uid"]] = norm
 
-        # Параллельно подтягиваем плечи для всех рейсов
         sem = asyncio.Semaphore(5)
         tasks = [
             self._enrich_flight_details(ev, sem)
