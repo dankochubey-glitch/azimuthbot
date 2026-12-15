@@ -61,7 +61,7 @@ def load_font(bold: bool, size: int) -> ImageFont.ImageFont:
                 return ImageFont.truetype(path, size)
             except Exception:
                 continue
-    return ImageFont.load_default()
+    return ImageFont.load_default(size=size)
 
 
 def parse_dt(dt_str: str) -> datetime:
