@@ -4,7 +4,8 @@ import json
 import logging
 import os
 import sqlite3
-from datetime import datetime, timedelta
+from collections import defaultdict
+from datetime import date, datetime, timedelta, timezone
 from typing import Dict, List, Optional, Tuple
 
 from aiogram import Bot, Dispatcher, F
@@ -27,7 +28,7 @@ from aiogram.types import (
 from dotenv import load_dotenv
 
 from parser import SkyLCAuthError, SkyLCParser
-from renderer import fmt_minutes, parse_dt, render_schedule_images
+from renderer import clean_crew_names, fmt_minutes, parse_dt, render_schedule_images
 
 load_dotenv()
 
@@ -51,6 +52,13 @@ MONTHS_NOM_UP = [
     "", "ЯНВАРЬ", "ФЕВРАЛЬ", "МАРТ", "АПРЕЛЬ", "МАЙ", "ИЮНЬ",
     "ИЮЛЬ", "АВГУСТ", "СЕНТЯБРЬ", "ОКТЯБРЬ", "НОЯБРЬ", "ДЕКАБРЬ"
 ]
+EVENT_TYPE_LABELS = {
+    1: "✈️ Рейс",
+    3: "📚 Подготовка",
+    4: "🌴 Отпуск",
+    14: "🌴 Отпуск",
+    5: "⏳ Резерв",
+}
 
 
 class AuthStates(StatesGroup):
@@ -80,7 +88,6 @@ def init_db():
             )
         """)
 
-        # Перенос основного аккаунта из .env (если задан)
         if DEFAULT_USER_ID and DEFAULT_LOGIN and DEFAULT_PASSWORD:
             conn.execute("""
                 INSERT INTO users (tg_user_id, login, password, initialized, created_at)
@@ -88,9 +95,8 @@ def init_db():
                 ON CONFLICT(tg_user_id) DO UPDATE SET
                     login = excluded.login,
                     password = excluded.password
-            """, (DEFAULT_USER_ID, DEFAULT_LOGIN, DEFAULT_PASSWORD, datetime.now().isoformat()))
+            """, (DEFAULT_USER_ID, DEFAULT_LOGIN, DEFAULT_PASSWORD, datetime.now(timezone.utc).isoformat()))
 
-            # Мягкая миграция старой таблицы events, если она осталась от прошлой версии
             old_table = conn.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name='events'"
             ).fetchone()
@@ -152,7 +158,7 @@ def upsert_user(tg_user_id: int, login: str, password: str, initialized: bool = 
                 login = excluded.login,
                 password = excluded.password,
                 initialized = excluded.initialized
-        """, (tg_user_id, login, password, int(initialized), datetime.now().isoformat()))
+        """, (tg_user_id, login, password, int(initialized), datetime.now(timezone.utc).isoformat()))
 
 
 def delete_user(tg_user_id: int):
@@ -195,7 +201,7 @@ def fmt_time_range(ev: dict) -> str:
     en = parse_dt(ev["plan_end"]) if ev.get("plan_end") else st
     dur = fmt_minutes(max(0, int((en - st).total_seconds() // 60)))
 
-    if ev["plan_type"] in (4, 14):
+    if ev.get("plan_type") in (4, 14):
         return f"по {en.strftime('%d.%m.%Y')}"
 
     if st.date() == en.date():
@@ -203,60 +209,152 @@ def fmt_time_range(ev: dict) -> str:
     return f"{st.strftime('%H:%M')} — {en.strftime('%d.%m %H:%M')} ({dur})"
 
 
-def compute_diff(old_map: Dict[str, dict], new_map: Dict[str, dict]) -> List[str]:
-    changes: List[str] = []
-    today_start = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+def _event_label(ev: dict) -> str:
+    kind = EVENT_TYPE_LABELS.get(ev.get("plan_type", 1), "📌 Событие")
+    route = ev.get("route") or ""
+    title = ev.get("title") or ""
+    if ev.get("plan_type") == 3 and title and route:
+        desc = f"{title} • {route}"
+    else:
+        desc = route or title
+    return f"{kind}: {desc}".strip(": ")
 
-    for uid, new_ev in sorted(new_map.items(), key=lambda x: x[1]["plan_start"]):
-        if uid not in old_map:
-            dt = parse_dt(new_ev["plan_start"])
-            route = new_ev.get("route") or new_ev.get("title", "")
-            changes.append(
-                f"➕ <b>Добавлено | {fmt_date_short(dt)}</b>\n"
-                f"   🕒 <code>{fmt_time_range(new_ev)}</code>\n"
-                f"   📍 {route}"
-            )
 
-    for uid, old_ev in sorted(old_map.items(), key=lambda x: x[1]["plan_start"]):
-        if uid not in new_map:
+def _format_shift_delta(old_st: datetime, new_st: datetime) -> str:
+    delta_mins = int((new_st - old_st).total_seconds() // 60)
+    if delta_mins == 0:
+        return ""
+    sign = "+" if delta_mins > 0 else "-"
+    return f" (сдвиг <code>{sign}{fmt_minutes(abs(delta_mins))}</code>)"
+
+
+def compute_diff(old_map: Dict[str, dict], new_map: Dict[str, dict]) -> Tuple[List[str], List[date]]:
+    """Возвращает (список текстовых блоков изменений, список затронутых дат)."""
+    today_start = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0, tzinfo=None)
+    records: List[Tuple[datetime, str]] = []
+    affected_dates: List[date] = []
+
+    added_by_date: Dict[date, List[dict]] = defaultdict(list)
+    removed_by_date: Dict[date, List[dict]] = defaultdict(list)
+
+    for uid, new_ev in new_map.items():
+        if uid not in old_map and new_ev.get("plan_start"):
+            end_dt = parse_dt(new_ev["plan_end"] or new_ev["plan_start"])
+            if end_dt >= today_start:
+                st_dt = parse_dt(new_ev["plan_start"])
+                added_by_date[st_dt.date()].append(new_ev)
+
+    for uid, old_ev in old_map.items():
+        if uid not in new_map and old_ev.get("plan_start"):
             end_dt = parse_dt(old_ev["plan_end"] or old_ev["plan_start"])
             if end_dt >= today_start:
                 st_dt = parse_dt(old_ev["plan_start"])
-                route = old_ev.get("route") or old_ev.get("title", "")
-                changes.append(
-                    f"❌ <b>Удалено | {fmt_date_short(st_dt)}</b>\n"
-                    f"   🕒 <code>{fmt_time_range(old_ev)}</code>\n"
-                    f"   📍 {route}"
-                )
+                removed_by_date[st_dt.date()].append(old_ev)
 
-    for uid, new_ev in sorted(new_map.items(), key=lambda x: x[1]["plan_start"]):
-        if uid not in old_map:
+    # 1. Ищем замены в рамках одного дня (сняли одно событие -> поставили другое)
+    all_change_days = sorted(set(added_by_date.keys()) | set(removed_by_date.keys()))
+    for d in all_change_days:
+        rem_list = sorted(removed_by_date[d], key=lambda x: x["plan_start"])
+        add_list = sorted(added_by_date[d], key=lambda x: x["plan_start"])
+        pairs_count = min(len(rem_list), len(add_list))
+
+        for i in range(pairs_count):
+            old_ev = rem_list[i]
+            new_ev = add_list[i]
+            st_dt = parse_dt(new_ev["plan_start"])
+            affected_dates.append(st_dt.date())
+            block = (
+                f"🔄 <b>Замена | {fmt_date_short(st_dt)}</b>\n"
+                f"   ❌ Было: <code>{fmt_time_range(old_ev)}</code> | {_event_label(old_ev)}\n"
+                f"   ✅ Стало: <code>{fmt_time_range(new_ev)}</code> | {_event_label(new_ev)}"
+            )
+            records.append((st_dt, block))
+
+        for old_ev in rem_list[pairs_count:]:
+            st_dt = parse_dt(old_ev["plan_start"])
+            affected_dates.append(st_dt.date())
+            block = (
+                f"❌ <b>Удалено | {fmt_date_short(st_dt)}</b>\n"
+                f"   🕒 <code>{fmt_time_range(old_ev)}</code>\n"
+                f"   📍 {_event_label(old_ev)}"
+            )
+            records.append((st_dt, block))
+
+        for new_ev in add_list[pairs_count:]:
+            st_dt = parse_dt(new_ev["plan_start"])
+            affected_dates.append(st_dt.date())
+            crew = clean_crew_names(new_ev.get("pilots", ""), new_ev.get("tab_no", ""))
+            crew_line = f"\n   👥 Экипаж: {crew}" if crew else ""
+            block = (
+                f"➕ <b>Добавлено | {fmt_date_short(st_dt)}</b>\n"
+                f"   🕒 <code>{fmt_time_range(new_ev)}</code>\n"
+                f"   📍 {_event_label(new_ev)}{crew_line}"
+            )
+            records.append((st_dt, block))
+
+    # 2. Изменения внутри существующих событий
+    for uid, new_ev in new_map.items():
+        if uid not in old_map or not new_ev.get("plan_start"):
             continue
         old_ev = old_map[uid]
+        end_dt = parse_dt(new_ev["plan_end"] or new_ev["plan_start"])
+        if end_dt < today_start:
+            continue
+
         diffs = []
+        old_st = parse_dt(old_ev["plan_start"])
+        new_st = parse_dt(new_ev["plan_start"])
 
         if old_ev["plan_start"] != new_ev["plan_start"] or old_ev["plan_end"] != new_ev["plan_end"]:
+            shift_str = _format_shift_delta(old_st, new_st)
             diffs.append(
-                f"   🕒 Время:\n"
+                f"   🕒 Время (UTC){shift_str}:\n"
                 f"      Было: <code>{fmt_time_range(old_ev)}</code>\n"
                 f"      Стало: <code>{fmt_time_range(new_ev)}</code>"
             )
 
-        if old_ev["route"] != new_ev["route"]:
-            diffs.append(f"   📍 Маршрут: <s>{old_ev['route']}</s> → <b>{new_ev['route']}</b>")
+        if (old_ev.get("route") or "") != (new_ev.get("route") or ""):
+            diffs.append(
+                f"   📍 Маршрут: <s>{old_ev.get('route') or '—'}</s> → <b>{new_ev.get('route') or '—'}</b>"
+            )
 
-        if not old_ev["has_asterisk"] and new_ev["has_asterisk"]:
+        if (old_ev.get("title") or "") != (new_ev.get("title") or ""):
+            diffs.append(
+                f"   🔢 Рейс / код: <s>{old_ev.get('title') or '—'}</s> → <b>{new_ev.get('title') or '—'}</b>"
+            )
+
+        old_crew = clean_crew_names(old_ev.get("pilots", ""), old_ev.get("tab_no", ""))
+        new_crew = clean_crew_names(new_ev.get("pilots", ""), new_ev.get("tab_no", ""))
+        if old_crew != new_crew:
+            diffs.append(
+                f"   👥 Экипаж: <s>{old_crew or '—'}</s> → <b>{new_crew or '—'}</b>"
+            )
+
+        old_ac = " ".join(filter(None, [old_ev.get("plane_type"), old_ev.get("bort")])).strip()
+        new_ac = " ".join(filter(None, [new_ev.get("plane_type"), new_ev.get("bort")])).strip()
+        if old_ac != new_ac and (old_ac or new_ac):
+            diffs.append(
+                f"   🛩 Борт: <s>{old_ac or '—'}</s> → <b>{new_ac or '—'}</b>"
+            )
+
+        if (old_ev.get("comment") or "") != (new_ev.get("comment") or ""):
+            diffs.append(
+                f"   💬 Примечание: <b>{new_ev.get('comment') or 'удалено'}</b>"
+            )
+
+        if not old_ev.get("has_asterisk") and new_ev.get("has_asterisk"):
             diffs.append("   ❗️ Появилась отметка об изменении (<code>*</code>)")
 
         if diffs:
-            dt = parse_dt(new_ev["plan_start"])
-            route = new_ev.get("route") or new_ev.get("title", "")
-            changes.append(
-                f"✏️ <b>Изменено | {fmt_date_short(dt)}</b>\n"
-                f"   📍 <b>{route}</b>\n" + "\n".join(diffs)
+            affected_dates.append(new_st.date())
+            block = (
+                f"✏️ <b>Изменено | {fmt_date_short(new_st)}</b>\n"
+                f"   📍 <b>{_event_label(new_ev)}</b>\n" + "\n".join(diffs)
             )
+            records.append((new_st, block))
 
-    return changes
+    records.sort(key=lambda x: x[0])
+    return [b for _, b in records], sorted(set(affected_dates))
 
 
 def main_keyboard() -> ReplyKeyboardMarkup:
@@ -291,6 +389,19 @@ async def send_images(bot: Bot, chat_id: int, images: List[bytes], prefix: str):
         await bot.send_media_group(chat_id, media=media)
 
 
+async def send_long_html(bot: Bot, chat_id: int, header: str, blocks: List[str]):
+    current = header
+    for block in blocks:
+        candidate = f"{current}\n\n{block}"
+        if len(candidate) > 3800:
+            await bot.send_message(chat_id, current, reply_markup=main_keyboard())
+            current = block
+        else:
+            current = candidate
+    if current:
+        await bot.send_message(chat_id, current, reply_markup=main_keyboard())
+
+
 async def check_single_user(bot: Bot, user: dict, manual: bool = False):
     tg_id = user["tg_user_id"]
     parser = SkyLCParser(user["login"], user["password"])
@@ -302,29 +413,37 @@ async def check_single_user(bot: Bot, user: dict, manual: bool = False):
             save_user_snapshot(tg_id, new_events)
             await bot.send_message(
                 tg_id,
-                f"✅ Мониторинг SkyLC (<code>{user['login']}</code>) запущен.\n"
+                f"✅ Мониторинг SkyLC (<code>{user['login']}</code>, UTC) запущен.\n"
                 f"Событий загружено: <b>{len(new_events)}</b>.",
                 reply_markup=main_keyboard(),
             )
             return
 
-        changes = compute_diff(old_events, new_events)
+        changes, affected_dates = compute_diff(old_events, new_events)
         save_user_snapshot(tg_id, new_events)
 
         if changes:
-            text = "🔄 <b>Обнаружены изменения в плане:</b>\n\n" + "\n\n".join(changes)
-            await bot.send_message(tg_id, text, reply_markup=main_keyboard())
+            await send_long_html(bot, tg_id, "🔄 <b>Обнаружены изменения в плане:</b>", changes)
 
-            today = datetime.now().date()
+            today = datetime.now(timezone.utc).date()
+            future_dates = [d for d in affected_dates if d >= today]
+            if future_dates and min(future_dates) > today + timedelta(days=6):
+                pic_start = min(future_dates)
+            else:
+                pic_start = today
+
             imgs = render_schedule_images(
-                new_events, today, today + timedelta(days=6), "ОБНОВЛЁННЫЙ ПЛАН НА 7 ДНЕЙ"
+                new_events,
+                pic_start,
+                pic_start + timedelta(days=6),
+                "АКТУАЛЬНЫЙ ПЛАН НА 7 ДНЕЙ",
             )
             await send_images(bot, tg_id, imgs, "week_updated")
         elif manual:
-            now_str = datetime.now().strftime("%H:%M")
+            now_str = datetime.now(timezone.utc).strftime("%H:%M")
             await bot.send_message(
                 tg_id,
-                f"✅ Изменений нет (проверено в {now_str}).",
+                f"✅ Изменений нет (проверено в {now_str} UTC).",
                 reply_markup=main_keyboard(),
             )
 
@@ -381,7 +500,7 @@ async def main():
         user = await ensure_registered(message, state)
         if user:
             await message.answer(
-                f"Бот мониторинга SkyLC активен (логин: <code>{user['login']}</code>).",
+                f"Бот мониторинга SkyLC активен (логин: <code>{user['login']}</code>, время: <b>UTC</b>).",
                 reply_markup=main_keyboard(),
             )
 
@@ -395,6 +514,7 @@ async def main():
         await message.answer(
             f"👤 <b>Подключённый аккаунт SkyLC</b>\n\n"
             f"Логин: <code>{user['login']}</code>\n"
+            f"Часовой пояс: <b>UTC</b>\n"
             f"Автопроверка: каждые <b>{CHECK_INTERVAL} мин</b>",
             reply_markup=account_inline_keyboard(),
         )
@@ -435,7 +555,6 @@ async def main():
     @dp.message(AuthStates.waiting_password)
     async def process_password(message: Message, state: FSMContext):
         password_text = (message.text or "").strip()
-        # Сразу удаляем сообщение с паролем из истории чата
         try:
             await message.delete()
         except Exception:
@@ -454,10 +573,10 @@ async def main():
             save_user_snapshot(message.from_user.id, events)
 
             await status_msg.edit_text(
-                f"✅ Аккаунт <code>{login_text}</code> успешно привязан!\n"
+                f"✅ Аккаунт <code>{login_text}</code> успешно привязан (время: <b>UTC</b>)!\n"
                 f"Загружено событий: <b>{len(events)}</b>. Проверка обновлений — каждые <b>{CHECK_INTERVAL} мин</b>."
             )
-            today = datetime.now().date()
+            today = datetime.now(timezone.utc).date()
             imgs = render_schedule_images(
                 events, today, today + timedelta(days=6), "РАСПИСАНИЕ НА НЕДЕЛЮ"
             )
@@ -487,7 +606,7 @@ async def main():
         if not user:
             return
         _, events = load_user_snapshot(user["tg_user_id"])
-        today = datetime.now().date()
+        today = datetime.now(timezone.utc).date()
         end_date = today + timedelta(days=6)
         imgs = render_schedule_images(events, today, end_date, "РАСПИСАНИЕ НА НЕДЕЛЮ")
         await send_images(bot, message.chat.id, imgs, "week")
@@ -498,7 +617,7 @@ async def main():
         if not user:
             return
         _, events = load_user_snapshot(user["tg_user_id"])
-        today = datetime.now().date()
+        today = datetime.now(timezone.utc).date()
         start_date = today.replace(day=1)
         last_day = calendar.monthrange(today.year, today.month)[1]
         end_date = today.replace(day=last_day)
@@ -512,7 +631,7 @@ async def main():
         if not user:
             return
         _, events = load_user_snapshot(user["tg_user_id"])
-        today = datetime.now().date()
+        today = datetime.now(timezone.utc).date()
         if today.month == 12:
             start_date = today.replace(year=today.year + 1, month=1, day=1)
         else:
