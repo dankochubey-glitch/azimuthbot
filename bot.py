@@ -31,7 +31,7 @@ SKYLC_LOGIN = os.getenv("SKYLC_LOGIN", "")
 SKYLC_PASSWORD = os.getenv("SKYLC_PASSWORD", "")
 CHECK_INTERVAL = int(os.getenv("CHECK_INTERVAL_MINUTES", "30"))
 
-DB_PATH = "schedule.db"
+DB_PATH = os.path.join(os.getenv("DATA_DIR", "."), "schedule.db")
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger(__name__)
