@@ -3,6 +3,7 @@ import re
 from datetime import datetime, date, timedelta
 from io import BytesIO
 from typing import Dict, List, Optional
+import httpx
 from PIL import Image, ImageDraw, ImageFont
 
 # Палитра Dark Aero
@@ -34,33 +35,73 @@ MONTHS_GEN_UP = [
     "ИЮЛЯ", "АВГУСТА", "СЕНТЯБРЯ", "ОКТЯБРЯ", "НОЯБРЯ", "ДЕКАБРЯ"
 ]
 
+FONT_URLS = {
+    False: [
+        "https://cdn.jsdelivr.net/npm/dejavu-fonts-ttf@2.37.3/ttf/DejaVuSans.ttf",
+        "https://unpkg.com/dejavu-fonts-ttf@2.37.3/ttf/DejaVuSans.ttf",
+    ],
+    True: [
+        "https://cdn.jsdelivr.net/npm/dejavu-fonts-ttf@2.37.3/ttf/DejaVuSans-Bold.ttf",
+        "https://unpkg.com/dejavu-fonts-ttf@2.37.3/ttf/DejaVuSans-Bold.ttf",
+    ],
+}
 
-def load_font(bold: bool, size: int) -> ImageFont.ImageFont:
+_FONT_PATH_CACHE: Dict[bool, Optional[str]] = {}
+
+
+def _resolve_font_path(bold: bool) -> Optional[str]:
+    if bold in _FONT_PATH_CACHE:
+        return _FONT_PATH_CACHE[bold]
+
+    filename = "DejaVuSans-Bold.ttf" if bold else "DejaVuSans.ttf"
+    data_fonts_dir = os.path.join(os.getenv("DATA_DIR", "."), "fonts")
+    local_candidates = [
+        filename,
+        os.path.join(data_fonts_dir, filename),
+    ]
+
     if os.name == "nt":
         win_dir = os.environ.get("WINDIR", "C:\\Windows")
-        files = ["segoeuib.ttf", "arialbd.ttf", "calibrib.ttf"] if bold else ["segoeui.ttf", "arial.ttf", "calibri.ttf"]
-        candidates = [os.path.join(win_dir, "Fonts", f) for f in files]
+        win_files = ["segoeuib.ttf", "arialbd.ttf"] if bold else ["segoeui.ttf", "arial.ttf"]
+        local_candidates.extend(os.path.join(win_dir, "Fonts", f) for f in win_files)
     else:
-        candidates = (
-            [
-                "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-                "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
-                "/usr/share/fonts/truetype/freefont/FreeSansBold.ttf",
-            ]
+        local_candidates.extend([
+            f"/usr/share/fonts/truetype/dejavu/{filename}",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf"
             if bold
-            else [
-                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-                "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-                "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
-            ]
-        )
+            else "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        ])
 
-    for path in candidates:
-        if os.path.exists(path):
-            try:
-                return ImageFont.truetype(path, size)
-            except Exception:
-                continue
+    for path in local_candidates:
+        if os.path.exists(path) and os.path.getsize(path) > 10_000:
+            _FONT_PATH_CACHE[bold] = path
+            return path
+
+    # Скачиваем шрифт с поддержкой кириллицы, если в контейнере нет системных шрифтов
+    os.makedirs(data_fonts_dir, exist_ok=True)
+    target_path = os.path.join(data_fonts_dir, filename)
+    for url in FONT_URLS[bold]:
+        try:
+            resp = httpx.get(url, timeout=15.0, follow_redirects=True)
+            if resp.status_code == 200 and len(resp.content) > 50_000:
+                with open(target_path, "wb") as f:
+                    f.write(resp.content)
+                _FONT_PATH_CACHE[bold] = target_path
+                return target_path
+        except Exception:
+            continue
+
+    _FONT_PATH_CACHE[bold] = None
+    return None
+
+
+def load_font(bold: bool, size: int) -> ImageFont.ImageFont:
+    path = _resolve_font_path(bold)
+    if path:
+        try:
+            return ImageFont.truetype(path, size)
+        except Exception:
+            pass
     return ImageFont.load_default(size=size)
 
 
@@ -80,14 +121,18 @@ def fmt_minutes(total_minutes: int) -> str:
     return f"{mins}м"
 
 
-def clean_crew_names(pilots_str: str) -> str:
+def clean_crew_names(pilots_str: str, my_tab_no: str = "") -> str:
     if not pilots_str:
         return ""
     parts = [p.strip() for p in pilots_str.split(",") if p.strip()]
     others = []
     for p in parts:
+        if my_tab_no and f"({my_tab_no})" in p:
+            continue
         p_clean = re.sub(r"\s*\(\d+\)", "", p).strip()
-        if "Кочубей" not in p_clean and p_clean:
+        if not my_tab_no and "Кочубей" in p_clean:
+            continue
+        if p_clean:
             others.append(p_clean)
     return ", ".join(others)
 
@@ -197,14 +242,14 @@ def _render_single_page(slots: List[dict], title: str, subtitle: str, page_label
     img = Image.new("RGB", (width, total_height), BG_COLOR)
     draw = ImageDraw.Draw(img)
 
-    f_title = load_font(True, 30)
-    f_sub = load_font(False, 16)
-    f_pill = load_font(True, 15)
-    f_date = load_font(True, 21)
-    f_time = load_font(True, 30)
-    f_route = load_font(True, 19)
-    f_meta = load_font(False, 15)
-    f_rest_title = load_font(True, 20)
+    f_title = load_font(True, 28)
+    f_sub = load_font(False, 15)
+    f_pill = load_font(True, 14)
+    f_date = load_font(True, 20)
+    f_time = load_font(True, 28)
+    f_route = load_font(True, 18)
+    f_meta = load_font(False, 14)
+    f_rest_title = load_font(True, 19)
 
     # Шапка
     draw.rounded_rectangle([margin_x, 20, width - margin_x, header_h - 12], radius=16, fill=HEADER_BG)
@@ -315,20 +360,20 @@ def _render_single_page(slots: List[dict], title: str, subtitle: str, page_label
             if ev.get("ground_minutes"):
                 bottom_parts.append(f"Стоянка: {fmt_minutes(ev['ground_minutes'])}")
 
-            crew = clean_crew_names(ev.get("pilots", ""))
+            crew = clean_crew_names(ev.get("pilots", ""), ev.get("tab_no", ""))
             if crew:
-                if len(crew) > 38:
-                    crew = crew[:37] + "…"
+                if len(crew) > 36:
+                    crew = crew[:35] + "…"
                 bottom_parts.append(f"Экипаж: {crew}")
             elif ev.get("comment"):
-                bottom_parts.append(ev["comment"][:42])
+                bottom_parts.append(ev["comment"][:40])
 
             meta_line = "  •  ".join(bottom_parts)
             draw.text((content_x, y + ch - 28), meta_line, font=f_meta, fill=TEXT_MUTED, anchor="lt")
 
             # Отметка об изменении (*)
             if ev.get("has_asterisk"):
-                star_txt = "❗️ *"
+                star_txt = "! *"
                 sw = int(draw.textlength(star_txt, font=f_pill)) + 16
                 draw.rounded_rectangle(
                     [right_x - sw, y + ch - 34, right_x, y + ch - 10],
