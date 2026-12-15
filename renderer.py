@@ -1,6 +1,6 @@
 import os
 import re
-from datetime import datetime, date, timedelta
+from datetime import datetime, date, timedelta, timezone
 from io import BytesIO
 from typing import Dict, List, Optional
 import httpx
@@ -334,7 +334,7 @@ def _render_single_page(slots: List[dict], title: str, subtitle: str, page_label
             draw.rounded_rectangle([dur_x, dur_y, dur_x + dur_w, dur_y + pill_h], radius=8, fill=accent)
             draw.text((dur_x + dur_w // 2, time_center_y), dur_label, font=f_pill, fill=BG_COLOR, anchor="mm")
 
-            # Справа сверху: сколько часов до следующего рейса/смены (увеличенный шрифт)
+            # Справа сверху: сколько часов до следующего рейса/смены
             rest_mins = slot.get("rest_after_mins")
             if rest_mins is not None:
                 rest_text = f"До след.: {fmt_minutes(rest_mins)}"
@@ -389,8 +389,8 @@ def _render_single_page(slots: List[dict], title: str, subtitle: str, page_label
         y += ch + card_gap
 
     # Подвал
-    now_str = datetime.now().strftime("%d.%m.%Y %H:%M")
-    footer_text = f"Обновлено: {now_str}  •  Местное время (LOC)  •  SkyLC Monitor"
+    now_str = datetime.now(timezone.utc).strftime("%d.%m.%Y %H:%M")
+    footer_text = f"Обновлено: {now_str} UTC  •  Время UTC  •  SkyLC Monitor"
     draw.text((width // 2, total_height - 22), footer_text, font=f_sub, fill=TEXT_DIM, anchor="mm")
 
     buf = BytesIO()
@@ -409,7 +409,7 @@ def render_schedule_images(
     slots = build_day_slots(all_events, start_date, end_date)
     subtitle = (
         f"{start_date.day:02d} {MONTHS_GEN_UP[start_date.month]} — "
-        f"{end_date.day:02d} {MONTHS_GEN_UP[end_date.month]} {end_date.year}  •  LOC"
+        f"{end_date.day:02d} {MONTHS_GEN_UP[end_date.month]} {end_date.year}  •  UTC"
     )
 
     if len(slots) <= days_per_page:
