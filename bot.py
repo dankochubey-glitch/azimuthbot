@@ -5,14 +5,20 @@ import logging
 import os
 import sqlite3
 from datetime import datetime, timedelta
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-from aiogram.filters import CommandStart
+from aiogram.filters import Command, CommandStart
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import (
     BufferedInputFile,
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
     InputMediaPhoto,
     KeyboardButton,
     Message,
@@ -26,9 +32,9 @@ from renderer import fmt_minutes, parse_dt, render_schedule_images
 load_dotenv()
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
-ALLOWED_USER_ID = int(os.getenv("ALLOWED_USER_ID", "0"))
-SKYLC_LOGIN = os.getenv("SKYLC_LOGIN", "")
-SKYLC_PASSWORD = os.getenv("SKYLC_PASSWORD", "")
+DEFAULT_USER_ID = int(os.getenv("ALLOWED_USER_ID", "0"))
+DEFAULT_LOGIN = os.getenv("SKYLC_LOGIN", "")
+DEFAULT_PASSWORD = os.getenv("SKYLC_PASSWORD", "")
 CHECK_INTERVAL = int(os.getenv("CHECK_INTERVAL_MINUTES", "30"))
 
 DB_PATH = os.path.join(os.getenv("DATA_DIR", "."), "schedule.db")
@@ -47,43 +53,137 @@ MONTHS_NOM_UP = [
 ]
 
 
+class AuthStates(StatesGroup):
+    waiting_login = State()
+    waiting_password = State()
+
+
+# --- Работа с многопользовательской БД SQLite ---
 def init_db():
+    os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
     with sqlite3.connect(DB_PATH) as conn:
         conn.execute("""
-            CREATE TABLE IF NOT EXISTS events (
-                uid TEXT PRIMARY KEY,
-                data_json TEXT NOT NULL
+            CREATE TABLE IF NOT EXISTS users (
+                tg_user_id INTEGER PRIMARY KEY,
+                login TEXT NOT NULL,
+                password TEXT NOT NULL,
+                initialized INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
             )
         """)
         conn.execute("""
-            CREATE TABLE IF NOT EXISTS meta (
-                key TEXT PRIMARY KEY,
-                value TEXT NOT NULL
+            CREATE TABLE IF NOT EXISTS user_events (
+                tg_user_id INTEGER NOT NULL,
+                uid TEXT NOT NULL,
+                data_json TEXT NOT NULL,
+                PRIMARY KEY (tg_user_id, uid)
             )
         """)
 
+        # Перенос основного аккаунта из .env (если задан)
+        if DEFAULT_USER_ID and DEFAULT_LOGIN and DEFAULT_PASSWORD:
+            conn.execute("""
+                INSERT INTO users (tg_user_id, login, password, initialized, created_at)
+                VALUES (?, ?, ?, 0, ?)
+                ON CONFLICT(tg_user_id) DO UPDATE SET
+                    login = excluded.login,
+                    password = excluded.password
+            """, (DEFAULT_USER_ID, DEFAULT_LOGIN, DEFAULT_PASSWORD, datetime.now().isoformat()))
 
-def load_snapshot() -> Tuple[bool, Dict[str, dict]]:
+            # Мягкая миграция старой таблицы events, если она осталась от прошлой версии
+            old_table = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='events'"
+            ).fetchone()
+            if old_table:
+                existing_count = conn.execute(
+                    "SELECT COUNT(*) FROM user_events WHERE tg_user_id = ?", (DEFAULT_USER_ID,)
+                ).fetchone()[0]
+                if existing_count == 0:
+                    old_rows = conn.execute("SELECT uid, data_json FROM events").fetchall()
+                    if old_rows:
+                        conn.executemany(
+                            "INSERT INTO user_events (tg_user_id, uid, data_json) VALUES (?, ?, ?)",
+                            [(DEFAULT_USER_ID, uid, data) for uid, data in old_rows],
+                        )
+                        conn.execute(
+                            "UPDATE users SET initialized = 1 WHERE tg_user_id = ?",
+                            (DEFAULT_USER_ID,),
+                        )
+
+
+def get_user(tg_user_id: int) -> Optional[dict]:
     with sqlite3.connect(DB_PATH) as conn:
-        cur = conn.execute("SELECT value FROM meta WHERE key = 'initialized'")
-        initialized = cur.fetchone() is not None
-        rows = conn.execute("SELECT uid, data_json FROM events").fetchall()
+        row = conn.execute(
+            "SELECT tg_user_id, login, password, initialized FROM users WHERE tg_user_id = ?",
+            (tg_user_id,),
+        ).fetchone()
+        if not row:
+            return None
+        return {
+            "tg_user_id": row[0],
+            "login": row[1],
+            "password": row[2],
+            "initialized": bool(row[3]),
+        }
+
+
+def get_all_users() -> List[dict]:
+    with sqlite3.connect(DB_PATH) as conn:
+        rows = conn.execute(
+            "SELECT tg_user_id, login, password, initialized FROM users"
+        ).fetchall()
+        return [
+            {
+                "tg_user_id": r[0],
+                "login": r[1],
+                "password": r[2],
+                "initialized": bool(r[3]),
+            }
+            for r in rows
+        ]
+
+
+def upsert_user(tg_user_id: int, login: str, password: str, initialized: bool = False):
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute("""
+            INSERT INTO users (tg_user_id, login, password, initialized, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(tg_user_id) DO UPDATE SET
+                login = excluded.login,
+                password = excluded.password,
+                initialized = excluded.initialized
+        """, (tg_user_id, login, password, int(initialized), datetime.now().isoformat()))
+
+
+def delete_user(tg_user_id: int):
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute("DELETE FROM user_events WHERE tg_user_id = ?", (tg_user_id,))
+        conn.execute("DELETE FROM users WHERE tg_user_id = ?", (tg_user_id,))
+
+
+def load_user_snapshot(tg_user_id: int) -> Tuple[bool, Dict[str, dict]]:
+    with sqlite3.connect(DB_PATH) as conn:
+        u_row = conn.execute(
+            "SELECT initialized FROM users WHERE tg_user_id = ?", (tg_user_id,)
+        ).fetchone()
+        initialized = bool(u_row[0]) if u_row else False
+        rows = conn.execute(
+            "SELECT uid, data_json FROM user_events WHERE tg_user_id = ?", (tg_user_id,)
+        ).fetchall()
         return initialized, {uid: json.loads(data) for uid, data in rows}
 
 
-def save_snapshot(events: Dict[str, dict]):
+def save_user_snapshot(tg_user_id: int, events: Dict[str, dict]):
     with sqlite3.connect(DB_PATH) as conn:
-        conn.execute("DELETE FROM events")
+        conn.execute("DELETE FROM user_events WHERE tg_user_id = ?", (tg_user_id,))
         conn.executemany(
-            "INSERT INTO events (uid, data_json) VALUES (?, ?)",
-            [(uid, json.dumps(ev, ensure_ascii=False)) for uid, ev in events.items()],
+            "INSERT INTO user_events (tg_user_id, uid, data_json) VALUES (?, ?, ?)",
+            [(tg_user_id, uid, json.dumps(ev, ensure_ascii=False)) for uid, ev in events.items()],
         )
-        conn.execute(
-            "INSERT OR REPLACE INTO meta (key, value) VALUES ('initialized', ?)",
-            (datetime.now().isoformat(),),
-        )
+        conn.execute("UPDATE users SET initialized = 1 WHERE tg_user_id = ?", (tg_user_id,))
 
 
+# --- Форматирование diff ---
 def fmt_date_short(dt: datetime) -> str:
     return f"{dt.day:02d} {MONTHS_RU[dt.month]} ({WEEKDAYS_RU[dt.weekday()]})"
 
@@ -164,8 +264,18 @@ def main_keyboard() -> ReplyKeyboardMarkup:
         keyboard=[
             [KeyboardButton(text="📅 Ближайшие 7 дней"), KeyboardButton(text="🔄 Проверить сейчас")],
             [KeyboardButton(text="🗓 Текущий месяц"), KeyboardButton(text="⏭ Следующий месяц")],
+            [KeyboardButton(text="👤 Аккаунт SkyLC")],
         ],
         resize_keyboard=True,
+    )
+
+
+def account_inline_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="🔄 Сменить логин / пароль", callback_data="acc_change")],
+            [InlineKeyboardButton(text="🗑 Удалить аккаунт из бота", callback_data="acc_delete")],
+        ]
     )
 
 
@@ -181,89 +291,213 @@ async def send_images(bot: Bot, chat_id: int, images: List[bytes], prefix: str):
         await bot.send_media_group(chat_id, media=media)
 
 
-async def check_schedule_job(bot: Bot, parser: SkyLCParser, manual: bool = False):
+async def check_single_user(bot: Bot, user: dict, manual: bool = False):
+    tg_id = user["tg_user_id"]
+    parser = SkyLCParser(user["login"], user["password"])
     try:
         new_events = await parser.fetch_two_months()
-        initialized, old_events = load_snapshot()
+        initialized, old_events = load_user_snapshot(tg_id)
 
         if not initialized:
-            save_snapshot(new_events)
+            save_user_snapshot(tg_id, new_events)
             await bot.send_message(
-                ALLOWED_USER_ID,
-                f"✅ Мониторинг SkyLC запущен. Событий в базе: <b>{len(new_events)}</b>.",
+                tg_id,
+                f"✅ Мониторинг SkyLC (<code>{user['login']}</code>) запущен.\n"
+                f"Событий загружено: <b>{len(new_events)}</b>.",
                 reply_markup=main_keyboard(),
             )
             return
 
         changes = compute_diff(old_events, new_events)
-        save_snapshot(new_events)
+        save_user_snapshot(tg_id, new_events)
 
         if changes:
             text = "🔄 <b>Обнаружены изменения в плане:</b>\n\n" + "\n\n".join(changes)
-            await bot.send_message(ALLOWED_USER_ID, text, reply_markup=main_keyboard())
+            await bot.send_message(tg_id, text, reply_markup=main_keyboard())
 
             today = datetime.now().date()
             imgs = render_schedule_images(
                 new_events, today, today + timedelta(days=6), "ОБНОВЛЁННЫЙ ПЛАН НА 7 ДНЕЙ"
             )
-            await send_images(bot, ALLOWED_USER_ID, imgs, "week_updated")
+            await send_images(bot, tg_id, imgs, "week_updated")
         elif manual:
             now_str = datetime.now().strftime("%H:%M")
             await bot.send_message(
-                ALLOWED_USER_ID,
+                tg_id,
                 f"✅ Изменений нет (проверено в {now_str}).",
                 reply_markup=main_keyboard(),
             )
 
-    except SkyLCAuthError as e:
-        logger.error("Auth error: %s", e)
-        await bot.send_message(ALLOWED_USER_ID, f"⚠️ {e}")
+    except SkyLCAuthError:
+        await bot.send_message(
+            tg_id,
+            f"⚠️ Не удалось войти в SkyLC под логином <code>{user['login']}</code> "
+            f"(возможно, сменился пароль). Нажмите <b>«👤 Аккаунт SkyLC»</b>, чтобы обновить данные.",
+            reply_markup=main_keyboard(),
+        )
     except Exception as e:
-        logger.exception("Error checking schedule")
+        logger.exception("Error checking schedule for user %s", tg_id)
         if manual:
-            await bot.send_message(ALLOWED_USER_ID, f"⚠️ Ошибка при запросе к SkyLC: <code>{e}</code>")
+            await bot.send_message(tg_id, f"⚠️ Ошибка при запросе к SkyLC: <code>{e}</code>")
+    finally:
+        await parser.close()
 
 
-async def scheduler_loop(bot: Bot, parser: SkyLCParser):
+async def scheduler_loop(bot: Bot):
     while True:
-        await check_schedule_job(bot, parser, manual=False)
+        users = get_all_users()
+        for user in users:
+            await check_single_user(bot, user, manual=False)
+            await asyncio.sleep(2)
         await asyncio.sleep(CHECK_INTERVAL * 60)
+
+
+async def ensure_registered(message: Message, state: FSMContext) -> Optional[dict]:
+    user = get_user(message.from_user.id)
+    if user:
+        return user
+    await state.set_state(AuthStates.waiting_login)
+    await message.answer(
+        "👋 Для просмотра расписания привяжите свой аккаунт SkyLC.\n\n"
+        "Введите ваш <b>логин</b> (например, <code>i.ivanov</code>):\n"
+        "<i>Для отмены введите /cancel</i>"
+    )
+    return None
 
 
 async def main():
     init_db()
     bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
-    dp = Dispatcher()
-    parser = SkyLCParser(SKYLC_LOGIN, SKYLC_PASSWORD)
+    dp = Dispatcher(storage=MemoryStorage())
+
+    @dp.message(Command("cancel"))
+    async def cmd_cancel(message: Message, state: FSMContext):
+        await state.clear()
+        await message.answer("Действие отменено.", reply_markup=main_keyboard())
 
     @dp.message(CommandStart())
-    async def cmd_start(message: Message):
-        if message.from_user.id != ALLOWED_USER_ID:
+    async def cmd_start(message: Message, state: FSMContext):
+        await state.clear()
+        user = await ensure_registered(message, state)
+        if user:
+            await message.answer(
+                f"Бот мониторинга SkyLC активен (логин: <code>{user['login']}</code>).",
+                reply_markup=main_keyboard(),
+            )
+
+    @dp.message(F.text == "👤 Аккаунт SkyLC")
+    async def btn_account(message: Message, state: FSMContext):
+        await state.clear()
+        user = get_user(message.from_user.id)
+        if not user:
+            await ensure_registered(message, state)
             return
-        await message.answer("Бот мониторинга SkyLC готов.", reply_markup=main_keyboard())
+        await message.answer(
+            f"👤 <b>Подключённый аккаунт SkyLC</b>\n\n"
+            f"Логин: <code>{user['login']}</code>\n"
+            f"Автопроверка: каждые <b>{CHECK_INTERVAL} мин</b>",
+            reply_markup=account_inline_keyboard(),
+        )
+
+    @dp.callback_query(F.data == "acc_change")
+    async def cb_acc_change(callback: CallbackQuery, state: FSMContext):
+        await callback.answer()
+        await state.set_state(AuthStates.waiting_login)
+        await callback.message.answer(
+            "Введите новый <b>логин</b> от SkyLC (например, <code>i.ivanov</code>):\n"
+            "<i>Для отмены введите /cancel</i>"
+        )
+
+    @dp.callback_query(F.data == "acc_delete")
+    async def cb_acc_delete(callback: CallbackQuery, state: FSMContext):
+        await state.clear()
+        delete_user(callback.from_user.id)
+        await callback.answer("Аккаунт удалён")
+        await callback.message.answer(
+            "🗑 Ваш логин, пароль и история расписания удалены из бота.\n"
+            "Чтобы подключиться снова, нажмите <b>«👤 Аккаунт SkyLC»</b>.",
+            reply_markup=main_keyboard(),
+        )
+
+    @dp.message(AuthStates.waiting_login)
+    async def process_login(message: Message, state: FSMContext):
+        login_text = (message.text or "").strip()
+        if not login_text or login_text.startswith("/"):
+            await message.answer("Введите корректный логин от SkyLC (или /cancel для отмены):")
+            return
+        await state.update_data(login=login_text)
+        await state.set_state(AuthStates.waiting_password)
+        await message.answer(
+            "Теперь введите <b>пароль</b> от SkyLC:\n"
+            "<i>(Сообщение с паролем будет сразу удалено из чата)</i>"
+        )
+
+    @dp.message(AuthStates.waiting_password)
+    async def process_password(message: Message, state: FSMContext):
+        password_text = (message.text or "").strip()
+        # Сразу удаляем сообщение с паролем из истории чата
+        try:
+            await message.delete()
+        except Exception:
+            pass
+
+        data = await state.get_data()
+        login_text = data.get("login", "")
+        await state.clear()
+
+        status_msg = await message.answer("⏳ Проверяю вход в SkyLC и загружаю расписание...")
+        parser = SkyLCParser(login_text, password_text)
+        try:
+            await parser.login()
+            events = await parser.fetch_two_months()
+            upsert_user(message.from_user.id, login_text, password_text, initialized=True)
+            save_user_snapshot(message.from_user.id, events)
+
+            await status_msg.edit_text(
+                f"✅ Аккаунт <code>{login_text}</code> успешно привязан!\n"
+                f"Загружено событий: <b>{len(events)}</b>. Проверка обновлений — каждые <b>{CHECK_INTERVAL} мин</b>."
+            )
+            today = datetime.now().date()
+            imgs = render_schedule_images(
+                events, today, today + timedelta(days=6), "РАСПИСАНИЕ НА НЕДЕЛЮ"
+            )
+            await send_images(bot, message.chat.id, imgs, "week_init")
+        except SkyLCAuthError:
+            await status_msg.edit_text(
+                "❌ Не удалось войти: неверный логин или пароль от SkyLC.\n"
+                "Нажмите <b>«👤 Аккаунт SkyLC»</b>, чтобы попробовать снова."
+            )
+        except Exception as e:
+            logger.exception("Registration error")
+            await status_msg.edit_text(f"⚠️ Ошибка при подключении к SkyLC: <code>{e}</code>")
+        finally:
+            await parser.close()
 
     @dp.message(F.text == "🔄 Проверить сейчас")
-    async def btn_check(message: Message):
-        if message.from_user.id != ALLOWED_USER_ID:
+    async def btn_check(message: Message, state: FSMContext):
+        user = await ensure_registered(message, state)
+        if not user:
             return
         await message.answer("⏳ Проверяю план в SkyLC...")
-        await check_schedule_job(bot, parser, manual=True)
+        await check_single_user(bot, user, manual=True)
 
     @dp.message(F.text == "📅 Ближайшие 7 дней")
-    async def btn_week(message: Message):
-        if message.from_user.id != ALLOWED_USER_ID:
+    async def btn_week(message: Message, state: FSMContext):
+        user = await ensure_registered(message, state)
+        if not user:
             return
-        _, events = load_snapshot()
+        _, events = load_user_snapshot(user["tg_user_id"])
         today = datetime.now().date()
         end_date = today + timedelta(days=6)
         imgs = render_schedule_images(events, today, end_date, "РАСПИСАНИЕ НА НЕДЕЛЮ")
         await send_images(bot, message.chat.id, imgs, "week")
 
     @dp.message(F.text == "🗓 Текущий месяц")
-    async def btn_curr_month(message: Message):
-        if message.from_user.id != ALLOWED_USER_ID:
+    async def btn_curr_month(message: Message, state: FSMContext):
+        user = await ensure_registered(message, state)
+        if not user:
             return
-        _, events = load_snapshot()
+        _, events = load_user_snapshot(user["tg_user_id"])
         today = datetime.now().date()
         start_date = today.replace(day=1)
         last_day = calendar.monthrange(today.year, today.month)[1]
@@ -273,10 +507,11 @@ async def main():
         await send_images(bot, message.chat.id, imgs, "curr_month")
 
     @dp.message(F.text == "⏭ Следующий месяц")
-    async def btn_next_month(message: Message):
-        if message.from_user.id != ALLOWED_USER_ID:
+    async def btn_next_month(message: Message, state: FSMContext):
+        user = await ensure_registered(message, state)
+        if not user:
             return
-        _, events = load_snapshot()
+        _, events = load_user_snapshot(user["tg_user_id"])
         today = datetime.now().date()
         if today.month == 12:
             start_date = today.replace(year=today.year + 1, month=1, day=1)
@@ -288,12 +523,11 @@ async def main():
         imgs = render_schedule_images(events, start_date, end_date, title)
         await send_images(bot, message.chat.id, imgs, "next_month")
 
-    bg_task = asyncio.create_task(scheduler_loop(bot, parser))
+    bg_task = asyncio.create_task(scheduler_loop(bot))
     try:
         await dp.start_polling(bot)
     finally:
         bg_task.cancel()
-        await parser.close()
         await bot.session.close()
 
 
