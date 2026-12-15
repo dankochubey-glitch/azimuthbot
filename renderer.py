@@ -77,7 +77,6 @@ def _resolve_font_path(bold: bool) -> Optional[str]:
             _FONT_PATH_CACHE[bold] = path
             return path
 
-    # Скачиваем шрифт с поддержкой кириллицы, если в контейнере нет системных шрифтов
     os.makedirs(data_fonts_dir, exist_ok=True)
     target_path = os.path.join(data_fonts_dir, filename)
     for url in FONT_URLS[bold]:
@@ -235,8 +234,8 @@ def _render_single_page(slots: List[dict], title: str, subtitle: str, page_label
         else:
             ev = slot["event"]
             route_lines = [r.strip() for r in (ev.get("route") or ev.get("title") or "").split("//") if r.strip()]
-            extra_h = max(0, len(route_lines) - 1) * 26
-            card_heights.append(132 + extra_h)
+            extra_h = max(0, len(route_lines) - 1) * 28
+            card_heights.append(142 + extra_h)
 
     total_height = header_h + sum(card_heights) + card_gap * max(0, len(slots) - 1) + footer_h + 20
     img = Image.new("RGB", (width, total_height), BG_COLOR)
@@ -244,11 +243,13 @@ def _render_single_page(slots: List[dict], title: str, subtitle: str, page_label
 
     f_title = load_font(True, 28)
     f_sub = load_font(False, 15)
-    f_pill = load_font(True, 14)
+    f_wd_pill = load_font(True, 14)
+    f_pill = load_font(True, 16)
+    f_rest_pill = load_font(True, 16)
     f_date = load_font(True, 20)
     f_time = load_font(True, 28)
-    f_route = load_font(True, 18)
-    f_meta = load_font(False, 14)
+    f_route = load_font(True, 19)
+    f_meta = load_font(False, 17)
     f_rest_title = load_font(True, 19)
 
     # Шапка
@@ -290,7 +291,7 @@ def _render_single_page(slots: List[dict], title: str, subtitle: str, page_label
         bx = margin_x + 68 - badge_w // 2
         by = y + ch // 2 + 4
         draw.rounded_rectangle([bx, by, bx + badge_w, by + badge_h], radius=7, fill=accent)
-        draw.text((bx + badge_w // 2, by + badge_h // 2), wd_str, font=f_pill, fill=BG_COLOR, anchor="mm")
+        draw.text((bx + badge_w // 2, by + badge_h // 2), wd_str, font=f_wd_pill, fill=BG_COLOR, anchor="mm")
 
         sep_x = margin_x + 132
         draw.line([(sep_x, y + 14), (sep_x, y + ch - 14)], fill=(51, 65, 85), width=1)
@@ -318,26 +319,29 @@ def _render_single_page(slots: List[dict], title: str, subtitle: str, page_label
             else:
                 time_str = f"{st.strftime('%H:%M')} — {en.strftime('%d.%m %H:%M')}"
 
-            # Крупное время
-            draw.text((content_x, y + 20), time_str, font=f_time, fill=TEXT_WHITE, anchor="lt")
+            # Крупное время и точный вертикальный центр цифр для симметрии плашек
+            time_y = y + 20
+            draw.text((content_x, time_y), time_str, font=f_time, fill=TEXT_WHITE, anchor="lt")
+            time_bbox = draw.textbbox((content_x, time_y), time_str, font=f_time, anchor="lt")
+            time_center_y = (time_bbox[1] + time_bbox[3]) // 2
 
-            # Бейдж общей длительности
+            # Бейдж общей длительности (симметрично по центру цифр времени)
+            pill_h = 32
             dur_label = fmt_minutes(dur_mins)
-            time_w = draw.textlength(time_str, font=f_time)
-            dur_w = int(draw.textlength(dur_label, font=f_pill)) + 22
-            dur_x = int(content_x + time_w + 16)
-            dur_y = y + 23
-            draw.rounded_rectangle([dur_x, dur_y, dur_x + dur_w, dur_y + 28], radius=8, fill=accent)
-            draw.text((dur_x + dur_w // 2, dur_y + 14), dur_label, font=f_pill, fill=BG_COLOR, anchor="mm")
+            dur_w = int(draw.textlength(dur_label, font=f_pill)) + 24
+            dur_x = int(time_bbox[2] + 16)
+            dur_y = time_center_y - pill_h // 2
+            draw.rounded_rectangle([dur_x, dur_y, dur_x + dur_w, dur_y + pill_h], radius=8, fill=accent)
+            draw.text((dur_x + dur_w // 2, time_center_y), dur_label, font=f_pill, fill=BG_COLOR, anchor="mm")
 
-            # Справа сверху: сколько часов до следующего рейса/смены
+            # Справа сверху: сколько часов до следующего рейса/смены (увеличенный шрифт)
             rest_mins = slot.get("rest_after_mins")
             if rest_mins is not None:
                 rest_text = f"До след.: {fmt_minutes(rest_mins)}"
-                rw = int(draw.textlength(rest_text, font=f_pill)) + 22
+                rw = int(draw.textlength(rest_text, font=f_rest_pill)) + 26
                 rx = right_x - rw
-                draw.rounded_rectangle([rx, dur_y, right_x, dur_y + 28], radius=8, fill=PILL_DARK)
-                draw.text((rx + rw // 2, dur_y + 14), rest_text, font=f_pill, fill=CYAN, anchor="mm")
+                draw.rounded_rectangle([rx, dur_y, right_x, dur_y + pill_h], radius=8, fill=PILL_DARK)
+                draw.text((rx + rw // 2, time_center_y), rest_text, font=f_rest_pill, fill=CYAN, anchor="mm")
 
             # Маршрут или название подготовки
             raw_route = ev.get("route") or ev.get("title") or ""
@@ -345,12 +349,12 @@ def _render_single_page(slots: List[dict], title: str, subtitle: str, page_label
                 raw_route = f"{ev['title']} • {ev['route']}"
 
             route_lines = [r.strip() for r in raw_route.split("//") if r.strip()]
-            ry = y + 62
+            ry = y + 66
             for line in route_lines:
                 draw.text((content_x, ry), line, font=f_route, fill=TEXT_WHITE, anchor="lt")
-                ry += 26
+                ry += 28
 
-            # Нижняя строка: полётное время + стоянка + экипаж/примечание
+            # Нижняя строка: белым цветом и увеличенным шрифтом
             bottom_parts = []
             if ev.get("flight_minutes"):
                 bottom_parts.append(f"Полётное: {fmt_minutes(ev['flight_minutes'])}")
@@ -362,25 +366,25 @@ def _render_single_page(slots: List[dict], title: str, subtitle: str, page_label
 
             crew = clean_crew_names(ev.get("pilots", ""), ev.get("tab_no", ""))
             if crew:
-                if len(crew) > 36:
-                    crew = crew[:35] + "…"
+                if len(crew) > 32:
+                    crew = crew[:31] + "…"
                 bottom_parts.append(f"Экипаж: {crew}")
             elif ev.get("comment"):
-                bottom_parts.append(ev["comment"][:40])
+                bottom_parts.append(ev["comment"][:38])
 
             meta_line = "  •  ".join(bottom_parts)
-            draw.text((content_x, y + ch - 28), meta_line, font=f_meta, fill=TEXT_MUTED, anchor="lt")
+            draw.text((content_x, y + ch - 34), meta_line, font=f_meta, fill=TEXT_WHITE, anchor="lt")
 
             # Отметка об изменении (*)
             if ev.get("has_asterisk"):
                 star_txt = "! *"
                 sw = int(draw.textlength(star_txt, font=f_pill)) + 16
                 draw.rounded_rectangle(
-                    [right_x - sw, y + ch - 34, right_x, y + ch - 10],
+                    [right_x - sw, y + ch - 38, right_x, y + ch - 12],
                     radius=6,
                     fill=RED,
                 )
-                draw.text((right_x - sw // 2, y + ch - 22), star_txt, font=f_pill, fill=TEXT_WHITE, anchor="mm")
+                draw.text((right_x - sw // 2, y + ch - 25), star_txt, font=f_pill, fill=TEXT_WHITE, anchor="mm")
 
         y += ch + card_gap
 
