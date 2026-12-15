@@ -2,7 +2,7 @@ import asyncio
 import html
 import json
 import re
-from datetime import datetime, date
+from datetime import datetime, date, timezone
 from typing import Dict, List, Optional, Tuple
 import httpx
 from bs4 import BeautifulSoup
@@ -89,7 +89,7 @@ class SkyLCParser:
         date_str = target_date.strftime("01.%m.%Y")
         data = {
             "dateFrom": date_str,
-            "time_type": "LOC",
+            "time_type": "UTC",
         }
         resp = await self.client.post(target_url, data=data)
         resp.raise_for_status()
@@ -183,9 +183,9 @@ class SkyLCParser:
 
     @staticmethod
     def _extract_tablet_json(page_html: str) -> List[dict]:
-        marker = re.search(r"CreateTablet\(\s*['\"]LOC['\"]\s*,\s*", page_html)
+        marker = re.search(r"CreateTablet\(\s*['\"]UTC['\"]\s*,\s*", page_html)
         if not marker:
-            raise ValueError("Не найден блок CreateTablet на странице расписания.")
+            raise ValueError("Не найден блок CreateTablet('UTC') на странице расписания.")
 
         start_idx = page_html.find("[", marker.end())
         if start_idx == -1:
@@ -226,7 +226,7 @@ class SkyLCParser:
             "plan_id": plan_id,
             "tab_no": str(raw.get("tab_no") or ""),
             "id_para": raw.get("id_para"),
-            "min_para_date_local": raw.get("min_para_date_local"),
+            "min_para_date_local": raw.get("min_para_date_local") or raw.get("min_para_date_utc"),
             "plan_date": raw.get("plan_date") or "",
             "plan_start": (raw.get("plan_start") or "")[:16],
             "plan_end": (raw.get("plan_end") or "")[:16],
@@ -244,7 +244,7 @@ class SkyLCParser:
         }
 
     async def fetch_two_months(self, base_date: Optional[date] = None) -> Dict[str, dict]:
-        today = base_date or datetime.now().date()
+        today = base_date or datetime.now(timezone.utc).date()
         first_curr = today.replace(day=1)
 
         if first_curr.month == 12:
