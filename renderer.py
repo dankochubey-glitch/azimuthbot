@@ -9,7 +9,8 @@ from PIL import Image, ImageDraw, ImageFont
 # Палитра Dark Aero
 BG_COLOR = (13, 19, 33)            # Основной фон (#0D1321)
 HEADER_BG = (24, 34, 54)           # Фон шапки (#182236)
-CARD_FLIGHT = (26, 38, 60)         # Карточка рейса (#1A263C)
+CARD_FLIGHT = (26, 38, 60)         # Карточка обычного рейса (#1A263C)
+CARD_TRIP = (26, 33, 68)           # Карточка многодневной командировки (#1A2144)
 CARD_REST = (19, 42, 38)           # Карточка выходного/отпуска (#132A26)
 CARD_GROUND = (37, 30, 58)         # Карточка наземки/КТС/ВЛЭК (#251E3A)
 CARD_RESERVE = (46, 39, 25)        # Карточка резерва (#2E2719)
@@ -19,11 +20,14 @@ TEXT_WHITE = (248, 250, 252)
 TEXT_MUTED = (148, 163, 184)
 TEXT_DIM = (100, 116, 139)
 
-CYAN = (56, 189, 248)              # Рейсы
+CYAN = (56, 189, 248)              # Обычные рейсы
+INDIGO = (129, 140, 248)           # Командировки (>= 24ч)
 GREEN = (34, 197, 94)              # Выходные / Отпуск
 PURPLE = (168, 85, 247)            # Наземная подготовка
 AMBER = (245, 158, 11)             # Резерв / Внимание
 RED = (239, 68, 68)                # Красная звёздочка *
+
+MULTI_DAY_THRESHOLD_MINS = 24 * 60
 
 WEEKDAYS_RU = ["ПН", "ВТ", "СР", "ЧТ", "ПТ", "СБ", "ВС"]
 MONTHS_SHORT_UP = [
@@ -136,6 +140,16 @@ def clean_crew_names(pilots_str: str, my_tab_no: str = "") -> str:
     return ", ".join(others)
 
 
+def is_multi_day_trip(ev: dict) -> bool:
+    if ev.get("plan_type") != 1 or not ev.get("plan_start") or not ev.get("plan_end"):
+        return False
+    st = parse_dt(ev["plan_start"])
+    en = parse_dt(ev["plan_end"])
+    dur_mins = int((en - st).total_seconds() // 60)
+    end_trip_date = (en - timedelta(minutes=1)).date() if en > st else en.date()
+    return dur_mins >= MULTI_DAY_THRESHOLD_MINS and end_trip_date > st.date()
+
+
 def compute_rest_between_events(all_events: Dict[str, dict]) -> Dict[str, int]:
     """Считает точный интервал (в минутах) от окончания каждого рабочего события до начала следующего."""
     work_events = []
@@ -162,7 +176,7 @@ def compute_rest_between_events(all_events: Dict[str, dict]) -> Dict[str, int]:
 
 
 def build_day_slots(all_events: Dict[str, dict], start_date: date, end_date: date) -> List[dict]:
-    """Формирует список дней от start_date до end_date, заполняя пустые дни как ВЫХОДНОЙ."""
+    """Формирует список дней от start_date до end_date с выделением многодневных командировок."""
     rest_after_map = compute_rest_between_events(all_events)
     sorted_events = sorted(
         [ev for ev in all_events.values() if ev.get("plan_start")],
@@ -172,7 +186,7 @@ def build_day_slots(all_events: Dict[str, dict], start_date: date, end_date: dat
     slots: List[dict] = []
     curr = start_date
     while curr <= end_date:
-        day_events = []
+        day_slots: List[dict] = []
         covering_vacation = None
         post_flight_rest = False
 
@@ -185,20 +199,44 @@ def build_day_slots(all_events: Dict[str, dict], start_date: date, end_date: dat
                 end_vac_date = (en - timedelta(minutes=1)).date() if en > st else en.date()
                 if st.date() <= curr <= end_vac_date:
                     covering_vacation = ev
+            elif is_multi_day_trip(ev):
+                end_trip_date = (en - timedelta(minutes=1)).date() if en > st else en.date()
+                if st.date() <= curr <= end_trip_date:
+                    total_days = (end_trip_date - st.date()).days + 1
+                    full_days = max(0, (end_trip_date - st.date()).days - 1)
+                    day_idx = (curr - st.date()).days + 1
+                    if curr == st.date():
+                        trip_role = "trip_start"
+                        rest_val = None
+                    elif curr == end_trip_date:
+                        trip_role = "trip_end"
+                        rest_val = rest_after_map.get(ev["uid"])
+                    else:
+                        trip_role = "trip_mid"
+                        rest_val = None
+
+                    day_slots.append({
+                        "date": curr,
+                        "kind": trip_role,
+                        "event": ev,
+                        "rest_after_mins": rest_val,
+                        "trip_day_idx": day_idx,
+                        "trip_total_days": total_days,
+                        "trip_full_days": full_days,
+                    })
             else:
                 if st.date() == curr:
-                    day_events.append(ev)
+                    day_slots.append({
+                        "date": curr,
+                        "kind": "event",
+                        "event": ev,
+                        "rest_after_mins": rest_after_map.get(ev["uid"]),
+                    })
                 elif st.date() < curr <= en.date():
                     post_flight_rest = True
 
-        if day_events:
-            for ev in day_events:
-                slots.append({
-                    "date": curr,
-                    "kind": "event",
-                    "event": ev,
-                    "rest_after_mins": rest_after_map.get(ev["uid"]),
-                })
+        if day_slots:
+            slots.extend(day_slots)
         elif covering_vacation:
             slots.append({
                 "date": curr,
@@ -248,6 +286,7 @@ def _render_single_page(slots: List[dict], title: str, subtitle: str, page_label
     f_rest_pill = load_font(True, 16)
     f_date = load_font(True, 20)
     f_time = load_font(True, 28)
+    f_trip_head = load_font(True, 23)
     f_route = load_font(True, 19)
     f_meta = load_font(False, 17)
     f_rest_title = load_font(True, 19)
@@ -267,6 +306,9 @@ def _render_single_page(slots: List[dict], title: str, subtitle: str, page_label
         if kind in ("rest", "vacation"):
             card_bg = CARD_REST
             accent = GREEN
+        elif kind in ("trip_start", "trip_mid", "trip_end"):
+            card_bg = CARD_TRIP
+            accent = INDIGO
         else:
             ptype = ev.get("plan_type", 1)
             if ptype == 3:
@@ -313,35 +355,79 @@ def _render_single_page(slots: List[dict], title: str, subtitle: str, page_label
             st = parse_dt(ev["plan_start"])
             en = parse_dt(ev["plan_end"] or ev["plan_start"])
             dur_mins = max(0, int((en - st).total_seconds() // 60))
-
-            if st.date() == en.date():
-                time_str = f"{st.strftime('%H:%M')} — {en.strftime('%H:%M')}"
-            else:
-                time_str = f"{st.strftime('%H:%M')} — {en.strftime('%d.%m %H:%M')}"
-
-            # Крупное время и точный вертикальный центр цифр для симметрии плашек
-            time_y = y + 20
-            draw.text((content_x, time_y), time_str, font=f_time, fill=TEXT_WHITE, anchor="lt")
-            time_bbox = draw.textbbox((content_x, time_y), time_str, font=f_time, anchor="lt")
-            time_center_y = (time_bbox[1] + time_bbox[3]) // 2
-
-            # Бейдж общей длительности (симметрично по центру цифр времени)
             pill_h = 32
-            dur_label = fmt_minutes(dur_mins)
-            dur_w = int(draw.textlength(dur_label, font=f_pill)) + 24
-            dur_x = int(time_bbox[2] + 16)
-            dur_y = time_center_y - pill_h // 2
-            draw.rounded_rectangle([dur_x, dur_y, dur_x + dur_w, dur_y + pill_h], radius=8, fill=accent)
-            draw.text((dur_x + dur_w // 2, time_center_y), dur_label, font=f_pill, fill=BG_COLOR, anchor="mm")
 
-            # Справа сверху: сколько часов до следующего рейса/смены
-            rest_mins = slot.get("rest_after_mins")
-            if rest_mins is not None:
-                rest_text = f"До след.: {fmt_minutes(rest_mins)}"
-                rw = int(draw.textlength(rest_text, font=f_rest_pill)) + 26
-                rx = right_x - rw
-                draw.rounded_rectangle([rx, dur_y, right_x, dur_y + pill_h], radius=8, fill=PILL_DARK)
-                draw.text((rx + rw // 2, time_center_y), rest_text, font=f_rest_pill, fill=CYAN, anchor="mm")
+            if kind in ("trip_start", "trip_mid", "trip_end"):
+                day_idx = slot["trip_day_idx"]
+                total_days = slot["trip_total_days"]
+                full_days = slot["trip_full_days"]
+
+                if kind == "trip_start":
+                    head_str = f"{st.strftime('%H:%M')} — {en.strftime('%d.%m %H:%M')}"
+                    head_font = f_time
+                    dur_label = fmt_minutes(dur_mins)
+                elif kind == "trip_mid":
+                    head_str = "КОМАНДИРОВКА • ПОЛНЫЙ ДЕНЬ"
+                    head_font = f_trip_head
+                    dur_label = f"День {day_idx}/{total_days}"
+                else:
+                    head_str = f"КОМАНДИРОВКА • ДО {en.strftime('%H:%M')}"
+                    head_font = f_trip_head
+                    dur_label = f"День {day_idx}/{total_days}"
+
+                time_y = y + 20 if head_font == f_time else y + 23
+                draw.text((content_x, time_y), head_str, font=head_font, fill=TEXT_WHITE, anchor="lt")
+                head_bbox = draw.textbbox((content_x, time_y), head_str, font=head_font, anchor="lt")
+                head_center_y = (head_bbox[1] + head_bbox[3]) // 2
+
+                dur_w = int(draw.textlength(dur_label, font=f_pill)) + 24
+                dur_x = int(head_bbox[2] + 16)
+                dur_y = head_center_y - pill_h // 2
+                draw.rounded_rectangle([dur_x, dur_y, dur_x + dur_w, dur_y + pill_h], radius=8, fill=INDIGO)
+                draw.text((dur_x + dur_w // 2, head_center_y), dur_label, font=f_pill, fill=BG_COLOR, anchor="mm")
+
+                if kind == "trip_start":
+                    if full_days > 0:
+                        right_badge = f"День 1/{total_days} • {full_days} полн. дн."
+                    else:
+                        right_badge = f"Командировка • День 1/{total_days}"
+                    rw = int(draw.textlength(right_badge, font=f_rest_pill)) + 24
+                    rx = right_x - rw
+                    draw.rounded_rectangle([rx, dur_y, right_x, dur_y + pill_h], radius=8, fill=PILL_DARK)
+                    draw.text((rx + rw // 2, head_center_y), right_badge, font=f_rest_pill, fill=INDIGO, anchor="mm")
+                elif kind == "trip_end":
+                    rest_mins = slot.get("rest_after_mins")
+                    if rest_mins is not None:
+                        rest_text = f"До след.: {fmt_minutes(rest_mins)}"
+                        rw = int(draw.textlength(rest_text, font=f_rest_pill)) + 26
+                        rx = right_x - rw
+                        draw.rounded_rectangle([rx, dur_y, right_x, dur_y + pill_h], radius=8, fill=PILL_DARK)
+                        draw.text((rx + rw // 2, head_center_y), rest_text, font=f_rest_pill, fill=CYAN, anchor="mm")
+            else:
+                if st.date() == en.date():
+                    time_str = f"{st.strftime('%H:%M')} — {en.strftime('%H:%M')}"
+                else:
+                    time_str = f"{st.strftime('%H:%M')} — {en.strftime('%d.%m %H:%M')}"
+
+                time_y = y + 20
+                draw.text((content_x, time_y), time_str, font=f_time, fill=TEXT_WHITE, anchor="lt")
+                time_bbox = draw.textbbox((content_x, time_y), time_str, font=f_time, anchor="lt")
+                time_center_y = (time_bbox[1] + time_bbox[3]) // 2
+
+                dur_label = fmt_minutes(dur_mins)
+                dur_w = int(draw.textlength(dur_label, font=f_pill)) + 24
+                dur_x = int(time_bbox[2] + 16)
+                dur_y = time_center_y - pill_h // 2
+                draw.rounded_rectangle([dur_x, dur_y, dur_x + dur_w, dur_y + pill_h], radius=8, fill=accent)
+                draw.text((dur_x + dur_w // 2, time_center_y), dur_label, font=f_pill, fill=BG_COLOR, anchor="mm")
+
+                rest_mins = slot.get("rest_after_mins")
+                if rest_mins is not None:
+                    rest_text = f"До след.: {fmt_minutes(rest_mins)}"
+                    rw = int(draw.textlength(rest_text, font=f_rest_pill)) + 26
+                    rx = right_x - rw
+                    draw.rounded_rectangle([rx, dur_y, right_x, dur_y + pill_h], radius=8, fill=PILL_DARK)
+                    draw.text((rx + rw // 2, time_center_y), rest_text, font=f_rest_pill, fill=CYAN, anchor="mm")
 
             # Маршрут или название подготовки
             raw_route = ev.get("route") or ev.get("title") or ""
@@ -354,11 +440,14 @@ def _render_single_page(slots: List[dict], title: str, subtitle: str, page_label
                 draw.text((content_x, ry), line, font=f_route, fill=TEXT_WHITE, anchor="lt")
                 ry += 28
 
-            # Нижняя строка: белым цветом и увеличенным шрифтом
+            # Нижняя строка
             bottom_parts = []
+            if kind in ("trip_mid", "trip_end"):
+                bottom_parts.append(f"Весь наряд: {fmt_minutes(dur_mins)}")
+
             if ev.get("flight_minutes"):
                 bottom_parts.append(f"Полётное: {fmt_minutes(ev['flight_minutes'])}")
-            else:
+            elif kind not in ("trip_mid", "trip_end"):
                 bottom_parts.append(f"Наряд: {fmt_minutes(dur_mins)}")
 
             if ev.get("ground_minutes"):
@@ -366,16 +455,15 @@ def _render_single_page(slots: List[dict], title: str, subtitle: str, page_label
 
             crew = clean_crew_names(ev.get("pilots", ""), ev.get("tab_no", ""))
             if crew:
-                if len(crew) > 32:
-                    crew = crew[:31] + "…"
+                if len(crew) > 28:
+                    crew = crew[:27] + "…"
                 bottom_parts.append(f"Экипаж: {crew}")
             elif ev.get("comment"):
-                bottom_parts.append(ev["comment"][:38])
+                bottom_parts.append(ev["comment"][:34])
 
             meta_line = "  •  ".join(bottom_parts)
             draw.text((content_x, y + ch - 34), meta_line, font=f_meta, fill=TEXT_WHITE, anchor="lt")
 
-            # Отметка об изменении (*)
             if ev.get("has_asterisk"):
                 star_txt = "! *"
                 sw = int(draw.textlength(star_txt, font=f_pill)) + 16
