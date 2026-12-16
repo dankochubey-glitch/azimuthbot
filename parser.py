@@ -2,7 +2,7 @@ import asyncio
 import html
 import json
 import re
-from datetime import datetime, date, timezone
+from datetime import datetime, date, timedelta, timezone
 from typing import Dict, List, Optional, Tuple
 import httpx
 from bs4 import BeautifulSoup
@@ -103,43 +103,128 @@ class SkyLCParser:
         return resp.text
 
     @staticmethod
-    def _parse_flight_details_html(details_html: str) -> Tuple[Optional[int], Optional[int]]:
+    def _clean_text(val: Optional[str]) -> str:
+        if not val:
+            return ""
+        text = html.unescape(str(val))
+        text = re.sub(r"<br\s*/?>", ", ", text, flags=re.IGNORECASE)
+        text = re.sub(r"<[^>]+>", "", text)
+        text = re.sub(r"\s+", " ", text).strip(" ,")
+        return text
+
+    @staticmethod
+    def _split_route_into_legs(route_str: str) -> List[Tuple[str, str]]:
+        pairs: List[Tuple[str, str]] = []
+        if not route_str:
+            return pairs
+        for chain in route_str.split("//"):
+            pts = [p.strip() for p in re.split(r"\s*(?:→|/)\s*", chain) if p.strip()]
+            for i in range(len(pts) - 1):
+                pairs.append((pts[i], pts[i + 1]))
+        return pairs
+
+    @classmethod
+    def _parse_flight_details_html(
+        cls,
+        details_html: str,
+        route_str: str = "",
+        plan_start_str: str = "",
+    ) -> Tuple[Optional[int], Optional[int], List[dict]]:
         soup = BeautifulSoup(details_html, "html.parser")
-        legs = []
+        raw_legs = []
 
         for tr in soup.find_all("tr", class_="tr-hover"):
             tds = tr.find_all("td", recursive=False)
             if len(tds) < 6:
                 continue
-            dep_str = tds[4].get_text(strip=True)
-            arr_str = tds[5].get_text(strip=True)
+            cells = [cls._clean_text(td.get_text(" ", strip=True)) for td in tds]
+            dep_str = cells[4]
+            arr_str = cells[5]
             try:
                 dep_dt = datetime.strptime(dep_str[:16], "%d-%m-%Y %H:%M")
                 arr_dt = datetime.strptime(arr_str[:16], "%d-%m-%Y %H:%M")
-                legs.append((dep_dt, arr_dt))
             except ValueError:
                 continue
 
-        if not legs:
-            return None, None
+            flight_no = ""
+            airports: List[str] = []
+            for idx, val in enumerate(cells[:4]):
+                if not val or val in ("-", "—"):
+                    continue
+                if re.match(r"^\d{1,2}$", val):
+                    continue
+                if not flight_no and re.match(r"^(?:[A-ZА-Я0-9]{2}\s*-?\s*)?\d{2,4}[A-ZА-Я]?$", val):
+                    flight_no = val
+                elif not re.search(r"\d{2}-\d{2}-\d{4}", val):
+                    airports.append(val)
 
-        legs.sort(key=lambda x: x[0])
+            dep_ap = airports[0] if len(airports) >= 1 else ""
+            arr_ap = airports[1] if len(airports) >= 2 else ""
+
+            raw_legs.append({
+                "flight_no": flight_no,
+                "dep_ap": dep_ap,
+                "arr_ap": arr_ap,
+                "dep_dt": dep_dt,
+                "arr_dt": arr_dt,
+            })
+
+        if not raw_legs:
+            return None, None, []
+
+        raw_legs.sort(key=lambda x: x["dep_dt"])
+
+        # Приводим времена легов к UTC, если таблица ajax-1 вернула местное время
+        tz_shift = timedelta(0)
+        if plan_start_str:
+            try:
+                utc_start = datetime.strptime(plan_start_str[:16], "%Y-%m-%d %H:%M")
+                diff_sec = (utc_start - raw_legs[0]["dep_dt"]).total_seconds()
+                diff_hours = round(diff_sec / 3600)
+                if abs(diff_hours) <= 12 and abs(diff_sec - diff_hours * 3600) < 60:
+                    tz_shift = timedelta(hours=diff_hours)
+            except ValueError:
+                pass
+
+        route_pairs = cls._split_route_into_legs(route_str)
+        use_route_fallback = len(route_pairs) == len(raw_legs)
+
         flight_mins = 0
         ground_mins = 0
+        parsed_legs: List[dict] = []
 
-        for i, (dep_dt, arr_dt) in enumerate(legs):
-            dur = int((arr_dt - dep_dt).total_seconds() // 60)
-            if dur > 0:
-                flight_mins += dur
-            if i > 0:
-                prev_arr = legs[i - 1][1]
-                stop = int((dep_dt - prev_arr).total_seconds() // 60)
+        for i, item in enumerate(raw_legs):
+            dep_dt = item["dep_dt"] + tz_shift
+            arr_dt = item["arr_dt"] + tz_shift
+            dur = max(0, int((arr_dt - dep_dt).total_seconds() // 60))
+            flight_mins += dur
+
+            dep_ap = item["dep_ap"] or (route_pairs[i][0] if use_route_fallback else "")
+            arr_ap = item["arr_ap"] or (route_pairs[i][1] if use_route_fallback else "")
+
+            ground_after: Optional[int] = None
+            if i + 1 < len(raw_legs):
+                next_dep = raw_legs[i + 1]["dep_dt"] + tz_shift
+                stop = int((next_dep - arr_dt).total_seconds() // 60)
                 if stop > 0:
                     ground_mins += stop
+                    ground_after = stop
+                else:
+                    ground_after = 0
 
-        return flight_mins, ground_mins
+            parsed_legs.append({
+                "flight_no": item["flight_no"],
+                "dep_ap": dep_ap,
+                "arr_ap": arr_ap,
+                "dep": dep_dt.strftime("%Y-%m-%d %H:%M"),
+                "arr": arr_dt.strftime("%Y-%m-%d %H:%M"),
+                "flight_mins": dur,
+                "ground_after_mins": ground_after,
+            })
 
-    async def _enrich_flight_details(self, event: dict, sem: asyncio.Semaphore) -> None:
+        return flight_mins, ground_mins, parsed_legs
+
+    async def enrich_single_event(self, event: dict) -> None:
         if event.get("plan_type") != 1:
             return
         id_para = event.get("id_para") or event.get("plan_id")
@@ -154,15 +239,28 @@ class SkyLCParser:
             "comment": "",
             "plan_type": "1",
         }
-        async with sem:
-            try:
+        try:
+            resp = await self.client.post(DETAILS_URL, data=payload)
+            resp.raise_for_status()
+            if 'id="form_login"' in resp.text or 'name="username"' in resp.text:
+                await self.login()
                 resp = await self.client.post(DETAILS_URL, data=payload)
                 resp.raise_for_status()
-                flight_mins, ground_mins = self._parse_flight_details_html(resp.text)
-                event["flight_minutes"] = flight_mins
-                event["ground_minutes"] = ground_mins
-            except Exception:
-                pass
+
+            flight_mins, ground_mins, legs = self._parse_flight_details_html(
+                resp.text,
+                route_str=event.get("route") or "",
+                plan_start_str=event.get("plan_start") or "",
+            )
+            event["flight_minutes"] = flight_mins
+            event["ground_minutes"] = ground_mins
+            event["legs"] = legs
+        except Exception:
+            pass
+
+    async def _enrich_flight_details(self, event: dict, sem: asyncio.Semaphore) -> None:
+        async with sem:
+            await self.enrich_single_event(event)
 
     @staticmethod
     def _extract_asterisk_ids(page_html: str) -> set:
@@ -210,16 +308,7 @@ class SkyLCParser:
 
     @staticmethod
     def _extract_tablet_json(page_html: str) -> List[dict]:
-        marker = re.search(r"CreateTablet\(\s*['\"]UTC['\"]\s*,\s*", page_html)
-        if not marker:
-            raise ValueError("Не найден блок CreateTablet('UTC') на странице расписания.")
-
-        start_idx = marker.end()
-        while start_idx < len(page_html) and page_html[start_idx].isspace():
-            start_idx += 1
-
-        rest = page_html[start_idx:]
-        if re.match(r"^(null|undefined|false|['\"]\s*['\"]|\))", rest, flags=re.IGNORECASE):
+        marker = re.search(r"CreateTablet\(\s*['\"]UTC['\"]\s*,\s*", page_html) if not marker: raise ValueError("Не найден блок CreateTablet('UTC') на странице расписания.")          start_idx = marker.end() while start_idx < len(page_html) and page_html[start_idx].isspace(): start_idx += 1          rest = page_html[start_idx:] if re.match(r"^(null\vert{}undefined\vert{}false\vert{}['\"]\s*['\"]\vert{}\))", rest, flags=re.IGNORECASE):
             return []
 
         if not rest.startswith(("[", "{")):
@@ -245,79 +334,10 @@ class SkyLCParser:
             return [item for item in data.values() if isinstance(item, dict)]
         return []
 
-    @staticmethod
-    def _clean_text(val: Optional[str]) -> str:
-        if not val:
-            return ""
-        text = html.unescape(str(val))
-        text = re.sub(r"<br\s*/?>", ", ", text, flags=re.IGNORECASE)
-        text = re.sub(r"<[^>]+>", "", text)
-        text = re.sub(r"\s+", " ", text).strip(" ,")
-        return text
-
     def _normalize_item(self, raw: dict, asterisk_ids: set) -> dict:
         plan_type = int(raw.get("plan_type") or 0)
         plan_id = str(raw.get("plan_id") or "")
         uid = f"{plan_type}_{plan_id}"
 
         raw_route = self._clean_text(raw.get("flight_route"))
-        clean_route = re.sub(r"\s*\[(прил\.|до)\s+.*?\]$", "", raw_route).strip()
-        clean_route = clean_route.replace(" / ", " → ")
-
-        title = self._clean_text(raw.get("flight_no"))
-        plane_type = self._clean_text(raw.get("plane_type"))
-        bort = self._clean_text(raw.get("bort_numbers"))
-        pilots = self._clean_text(raw.get("pilots"))
-        comment = self._clean_text(raw.get("comment_text"))
-
-        return {
-            "uid": uid,
-            "plan_type": plan_type,
-            "plan_id": plan_id,
-            "tab_no": str(raw.get("tab_no") or ""),
-            "id_para": raw.get("id_para"),
-            "min_para_date_local": raw.get("min_para_date_local") or raw.get("min_para_date_utc"),
-            "plan_date": raw.get("plan_date") or "",
-            "plan_start": (raw.get("plan_start") or "")[:16],
-            "plan_end": (raw.get("plan_end") or "")[:16],
-            "is_early": bool(raw.get("is_early")),
-            "title": title,
-            "route": clean_route,
-            "raw_route": raw_route,
-            "plane_type": plane_type,
-            "bort": bort,
-            "pilots": pilots,
-            "comment": comment,
-            "has_asterisk": plan_id in asterisk_ids,
-            "flight_minutes": None,
-            "ground_minutes": None,
-        }
-
-    async def fetch_two_months(self, base_date: Optional[date] = None) -> Dict[str, dict]:
-        today = base_date or datetime.now(timezone.utc).date()
-        first_curr = today.replace(day=1)
-
-        if first_curr.month == 12:
-            first_next = first_curr.replace(year=first_curr.year + 1, month=1)
-        else:
-            first_next = first_curr.replace(month=first_curr.month + 1)
-
-        events: Dict[str, dict] = {}
-        for month_start in (first_curr, first_next):
-            page_html = await self._fetch_month_html(month_start)
-            asterisk_ids = self._extract_asterisk_ids(page_html)
-            raw_items = self._extract_tablet_json(page_html)
-            for raw in raw_items:
-                norm = self._normalize_item(raw, asterisk_ids)
-                events[norm["uid"]] = norm
-
-        sem = asyncio.Semaphore(5)
-        tasks = [
-            self._enrich_flight_details(ev, sem)
-            for ev in events.values()
-            if ev.get("plan_type") == 1
-        ]
-        if tasks:
-            await asyncio.gather(*tasks)
-
-        return events
+        clean_route = re.sub(r"\s*\[(прил\.|до)\s+.*?
