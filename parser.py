@@ -182,18 +182,60 @@ class SkyLCParser:
         return asterisk_ids
 
     @staticmethod
+    def _extract_balanced_array(text: str, start_idx: int) -> str:
+        depth = 0
+        in_str: Optional[str] = None
+        escape = False
+        for i in range(start_idx, len(text)):
+            ch = text[i]
+            if in_str:
+                if escape:
+                    escape = False
+                elif ch == "\\":
+                    escape = True
+                elif ch == in_str:
+                    in_str = None
+                continue
+            if ch in ('"', "'"):
+                in_str = ch
+            elif ch == "[":
+                depth += 1
+            elif ch == "]":
+                depth -= 1
+                if depth == 0:
+                    return text[start_idx : i + 1]
+        raise ValueError("Не найдена закрывающая скобка ] массива CreateTablet.")
+
+    @staticmethod
     def _extract_tablet_json(page_html: str) -> List[dict]:
         marker = re.search(r"CreateTablet\(\s*['\"]UTC['\"]\s*,\s*", page_html)
         if not marker:
             raise ValueError("Не найден блок CreateTablet('UTC') на странице расписания.")
 
-        start_idx = page_html.find("[", marker.end())
-        if start_idx == -1:
-            raise ValueError("Не найдено начало JSON-массива в CreateTablet.")
+        rest = page_html[marker.end():]
+        # Если план на месяц ещё не опубликован, SkyLC передаёт null, undefined, "" или пустой аргумент
+        if re.match(r"^(null|undefined|false|['\"]\s*['\"]|\))", rest, flags=re.IGNORECASE):
+            return []
 
-        decoder = json.JSONDecoder()
-        items, _ = decoder.raw_decode(page_html, start_idx)
-        return items
+        if not rest.startswith("["):
+            snippet = rest[:80].replace("\n", " ")
+            raise ValueError(f"Неожиданный формат данных в CreateTablet: {snippet}")
+
+        start_idx = marker.end()
+        decoder = json.JSONDecoder(strict=False)
+        try:
+            items, _ = decoder.raw_decode(page_html, start_idx)
+            return items if isinstance(items, list) else []
+        except json.JSONDecodeError as orig_err:
+            raw_arr = SkyLCParser._extract_balanced_array(page_html, start_idx)
+            cleaned = re.sub(r",\s*([\]}])", r"\1", raw_arr)
+            cleaned = re.sub(r":\s*undefined\b", ": null", cleaned)
+            try:
+                items = json.loads(cleaned, strict=False)
+                return items if isinstance(items, list) else []
+            except json.JSONDecodeError:
+                err_ctx = page_html[max(0, orig_err.pos - 40) : orig_err.pos + 40].replace("\n", " ")
+                raise ValueError(f"Ошибка разбора JSON SkyLC ({orig_err.msg}): ...{err_ctx}...")
 
     @staticmethod
     def _clean_text(val: Optional[str]) -> str:
