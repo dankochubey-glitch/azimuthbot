@@ -27,7 +27,14 @@ from aiogram.types import (
 from dotenv import load_dotenv
 
 from parser import SkyLCAuthError, SkyLCParser
-from renderer import clean_crew_names, fmt_minutes, parse_dt, render_schedule_images
+from renderer import (
+    clean_crew_names,
+    fmt_minutes,
+    get_period_clickable_events,
+    is_multiday_trip,
+    parse_dt,
+    render_schedule_images,
+)
 
 load_dotenv()
 
@@ -179,6 +186,14 @@ def save_user_snapshot(tg_user_id: int, events: Dict[str, dict]):
             [(tg_user_id, uid, json.dumps(ev, ensure_ascii=False)) for uid, ev in events.items()],
         )
         conn.execute("UPDATE users SET initialized = 1 WHERE tg_user_id = ?", (tg_user_id,))
+
+
+def save_single_user_event(tg_user_id: int, event: dict):
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO user_events (tg_user_id, uid, data_json) VALUES (?, ?, ?)",
+            (tg_user_id, event["uid"], json.dumps(event, ensure_ascii=False)),
+        )
 
 
 def load_recent_removals(tg_user_id: int) -> Dict[str, dict]:
@@ -460,16 +475,110 @@ def account_inline_keyboard() -> InlineKeyboardMarkup:
     )
 
 
-async def send_images(bot: Bot, chat_id: int, images: List[bytes], prefix: str):
+def build_flights_inline_keyboard(flight_events: List[dict]) -> Optional[InlineKeyboardMarkup]:
+    if not flight_events:
+        return None
+    buttons = []
+    for ev in flight_events[:30]:
+        st = parse_dt(ev["plan_start"])
+        icon = "🧳" if is_multiday_trip(ev) else "✈️"
+        route_short = (ev.get("route") or ev.get("title") or "").replace(" // ", " / ")
+        if len(route_short) > 26:
+            route_short = route_short[:25] + "…"
+        label = f"{icon} {st.day:02d} {MONTHS_RU[st.month]} • {route_short}"
+        buttons.append(InlineKeyboardButton(text=label, callback_data=f"leg:{ev['uid']}"))
+
+    per_row = 2 if len(buttons) > 6 else 1
+    rows = [buttons[i : i + per_row] for i in range(0, len(buttons), per_row)]
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def format_legs_message(ev: dict) -> str:
+    st = parse_dt(ev["plan_start"])
+    en = parse_dt(ev["plan_end"] or ev["plan_start"])
+    total_dur = max(0, int((en - st).total_seconds() // 60))
+
+    header_icon = "🧳 <b>Детали командировки</b>" if is_multiday_trip(ev) else "✈️ <b>Детали рейса</b>"
+    route_full = ev.get("route") or ev.get("title") or ""
+    lines = [
+        f"{header_icon} | <b>{fmt_date_short(st)}</b>",
+        f"📍 <b>{route_full}</b>",
+        f"🕒 Наряд (UTC): <code>{fmt_time_range(ev)}</code>",
+        "",
+    ]
+
+    legs = ev.get("legs") or []
+    if not legs:
+        lines.append("<i>Подробная разбивка по легам недоступна для этого события.</i>")
+    else:
+        for leg in legs:
+            g_before = leg.get("ground_before_mins", 0)
+            if g_before > 0:
+                stop_label = "Эстафета / отдых" if g_before >= 360 else "Стоянка"
+                lines.append(f"⏳ <i>{stop_label}: {fmt_minutes(g_before)}</i>")
+
+            l_dep = parse_dt(leg["dep"])
+            l_arr = parse_dt(leg["arr"])
+            if l_dep.date() == l_arr.date():
+                t_str = f"{l_dep.strftime('%H:%M')} — {l_arr.strftime('%H:%M')}"
+            else:
+                t_str = f"{l_dep.strftime('%d.%m %H:%M')} — {l_arr.strftime('%d.%m %H:%M')}"
+
+            f_no = f" ({leg['flight_no']})" if leg.get("flight_no") else ""
+            dur_str = fmt_minutes(leg.get("duration_mins", 0))
+            lines.append(
+                f"<b>Лег {leg['num']}{f_no}:</b> {leg['route']}\n"
+                f"   🛫 <code>{t_str}</code> UTC (<b>{dur_str}</b>)"
+            )
+
+    lines.append("")
+    summary_parts = []
+    if ev.get("flight_minutes"):
+        summary_parts.append(f"Полётное: <b>{fmt_minutes(ev['flight_minutes'])}</b>")
+    if ev.get("ground_minutes"):
+        summary_parts.append(f"Стоянки: <b>{fmt_minutes(ev['ground_minutes'])}</b>")
+    summary_parts.append(f"Всего: <b>{fmt_minutes(total_dur)}</b>")
+    lines.append("📊 " + " • ".join(summary_parts))
+
+    crew = clean_crew_names(ev.get("pilots", ""), ev.get("tab_no", ""))
+    if crew:
+        lines.append(f"👥 Экипаж: {crew}")
+    ac = " ".join(filter(None, [ev.get("plane_type"), ev.get("bort")])).strip()
+    if ac:
+        lines.append(f"🛩 ВС: {ac}")
+
+    return "\n".join(lines)
+
+
+async def send_images(
+    bot: Bot,
+    chat_id: int,
+    images: List[bytes],
+    prefix: str,
+    flight_events: Optional[List[dict]] = None,
+):
+    inline_kb = build_flights_inline_keyboard(flight_events or [])
     if len(images) == 1:
         photo = BufferedInputFile(images[0], filename=f"{prefix}.png")
-        await bot.send_photo(chat_id, photo=photo, reply_markup=main_keyboard())
+        caption = "👇 Нажмите на рейс, чтобы открыть леги:" if inline_kb else None
+        await bot.send_photo(
+            chat_id,
+            photo=photo,
+            caption=caption,
+            reply_markup=inline_kb or main_keyboard(),
+        )
     else:
         media = [
             InputMediaPhoto(media=BufferedInputFile(img_bytes, filename=f"{prefix}_{i}.png"))
             for i, img_bytes in enumerate(images, start=1)
         ]
         await bot.send_media_group(chat_id, media=media)
+        if inline_kb:
+            await bot.send_message(
+                chat_id,
+                "👇 Нажмите на рейс или командировку, чтобы открыть леги:",
+                reply_markup=inline_kb,
+            )
 
 
 async def send_long_html(bot: Bot, chat_id: int, header: str, blocks: List[str]):
@@ -514,14 +623,13 @@ async def check_single_user(bot: Bot, user: dict, manual: bool = False):
                 pic_start = min(future_dates)
             else:
                 pic_start = today
+            pic_end = pic_start + timedelta(days=6)
 
             imgs = render_schedule_images(
-                new_events,
-                pic_start,
-                pic_start + timedelta(days=6),
-                "АКТУАЛЬНЫЙ ПЛАН НА 7 ДНЕЙ",
+                new_events, pic_start, pic_end, "АКТУАЛЬНЫЙ ПЛАН НА 7 ДНЕЙ"
             )
-            await send_images(bot, tg_id, imgs, "week_updated")
+            period_flights = get_period_clickable_events(new_events, pic_start, pic_end)
+            await send_images(bot, tg_id, imgs, "week_updated", period_flights)
         elif manual:
             now_str = datetime.now(timezone.utc).strftime("%H:%M")
             await bot.send_message(
@@ -622,6 +730,47 @@ async def main():
             reply_markup=main_keyboard(),
         )
 
+    @dp.callback_query(F.data == "del_msg")
+    async def cb_del_msg(callback: CallbackQuery):
+        await callback.answer()
+        try:
+            await callback.message.delete()
+        except Exception:
+            pass
+
+    @dp.callback_query(F.data.startswith("leg:"))
+    async def cb_leg_details(callback: CallbackQuery):
+        uid = callback.data.split(":", 1)[1]
+        user = get_user(callback.from_user.id)
+        if not user:
+            await callback.answer("Сначала привяжите аккаунт SkyLC.", show_alert=True)
+            return
+
+        _, events = load_user_snapshot(user["tg_user_id"])
+        ev = events.get(uid)
+        if not ev:
+            await callback.answer("Рейс не найден в актуальном плане.", show_alert=True)
+            return
+
+        if not ev.get("legs") and ev.get("plan_type") == 1:
+            await callback.answer("Загружаю леги из SkyLC...")
+            parser = SkyLCParser(user["login"], user["password"])
+            try:
+                await parser.login()
+                ev = await parser.enrich_single_event(ev)
+                save_single_user_event(user["tg_user_id"], ev)
+            except Exception:
+                pass
+            finally:
+                await parser.close()
+        else:
+            await callback.answer()
+
+        close_kb = InlineKeyboardMarkup(
+            inline_keyboard=[[InlineKeyboardButton(text="✖️ Закрыть", callback_data="del_msg")]]
+        )
+        await callback.message.answer(format_legs_message(ev), reply_markup=close_kb)
+
     @dp.message(AuthStates.waiting_login)
     async def process_login(message: Message, state: FSMContext):
         login_text = (message.text or "").strip()
@@ -660,10 +809,10 @@ async def main():
                 f"Загружено событий: <b>{len(events)}</b>. Проверка обновлений — каждые <b>{CHECK_INTERVAL} мин</b>."
             )
             today = datetime.now(timezone.utc).date()
-            imgs = render_schedule_images(
-                events, today, today + timedelta(days=6), "РАСПИСАНИЕ НА НЕДЕЛЮ"
-            )
-            await send_images(bot, message.chat.id, imgs, "week_init")
+            end_date = today + timedelta(days=6)
+            imgs = render_schedule_images(events, today, end_date, "РАСПИСАНИЕ НА НЕДЕЛЮ")
+            period_flights = get_period_clickable_events(events, today, end_date)
+            await send_images(bot, message.chat.id, imgs, "week_init", period_flights)
         except SkyLCAuthError:
             await status_msg.edit_text(
                 "❌ Не удалось войти: неверный логин или пароль от SkyLC.\n"
@@ -692,7 +841,8 @@ async def main():
         today = datetime.now(timezone.utc).date()
         end_date = today + timedelta(days=6)
         imgs = render_schedule_images(events, today, end_date, "РАСПИСАНИЕ НА НЕДЕЛЮ")
-        await send_images(bot, message.chat.id, imgs, "week")
+        period_flights = get_period_clickable_events(events, today, end_date)
+        await send_images(bot, message.chat.id, imgs, "week", period_flights)
 
     @dp.message(F.text == "🗓 Текущий месяц")
     async def btn_curr_month(message: Message, state: FSMContext):
@@ -706,7 +856,8 @@ async def main():
         end_date = today.replace(day=last_day)
         title = f"ПЛАН НА {MONTHS_NOM_UP[today.month]} {today.year}"
         imgs = render_schedule_images(events, start_date, end_date, title)
-        await send_images(bot, message.chat.id, imgs, "curr_month")
+        period_flights = get_period_clickable_events(events, start_date, end_date)
+        await send_images(bot, message.chat.id, imgs, "curr_month", period_flights)
 
     @dp.message(F.text == "⏭ Следующий месяц")
     async def btn_next_month(message: Message, state: FSMContext):
@@ -723,7 +874,8 @@ async def main():
         end_date = start_date.replace(day=last_day)
         title = f"ПЛАН НА {MONTHS_NOM_UP[start_date.month]} {start_date.year}"
         imgs = render_schedule_images(events, start_date, end_date, title)
-        await send_images(bot, message.chat.id, imgs, "next_month")
+        period_flights = get_period_clickable_events(events, start_date, end_date)
+        await send_images(bot, message.chat.id, imgs, "next_month", period_flights)
 
     bg_task = asyncio.create_task(scheduler_loop(bot))
     try:
