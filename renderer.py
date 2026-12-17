@@ -480,8 +480,11 @@ def _calc_item_height(item: dict) -> int:
     if kind == "arrival_strip":
         return 54
     ev = item["event"]
+    is_trip = kind in ("trip_flight", "trip_layover", "trip_fallback")
+    trip_day = item.get("trip_day", 1)
     note_txt, _ = format_comment_note(ev.get("comment", ""))
-    note_h = 26 if note_txt else 0
+    show_note = bool(note_txt) and (not is_trip or trip_day == 1)
+    note_h = 26 if show_note else 0
     if kind == "trip_layover":
         return 126 + note_h
     if kind == "trip_flight":
@@ -654,6 +657,7 @@ def _render_single_page(groups: List[dict], title: str, subtitle: str, page_labe
                 tcy = (tb[1] + tb[3]) // 2
 
                 note_txt, is_weekly_rest = format_comment_note(ev.get("comment", ""))
+                show_note = bool(note_txt) and trip_day == 1
                 pill_h = 28
                 cursor_x = int(tb[2] + 14)
                 if lay_mins:
@@ -664,7 +668,7 @@ def _render_single_page(groups: List[dict], title: str, subtitle: str, page_labe
                         draw.text((cursor_x + bw // 2, tcy), badge_lbl, font=f_pill, fill=INDIGO, anchor="mm")
                         cursor_x += bw + 8
 
-                if is_weekly_rest:
+                if is_weekly_rest and show_note:
                     wrest_lbl = "42ч отдых"
                     ww = int(draw.textlength(wrest_lbl, font=f_pill)) + 18
                     if cursor_x + ww <= right_x:
@@ -675,7 +679,7 @@ def _render_single_page(groups: List[dict], title: str, subtitle: str, page_labe
                 route_label = _truncate_to_width(draw, route_label, f_route, right_x - content_x)
                 draw.text((content_x, iy + 58), route_label, font=f_route, fill=TEXT_LIGHT, anchor="lt")
 
-                if note_txt:
+                if show_note:
                     note_line = _truncate_to_width(draw, f"Прим.: {note_txt}", f_note, right_x - content_x)
                     draw.text((content_x, iy + 90), note_line, font=f_note, fill=GREEN_SOFT if is_weekly_rest else TEXT_LIGHT, anchor="lt")
 
@@ -688,22 +692,10 @@ def _render_single_page(groups: List[dict], title: str, subtitle: str, page_labe
                 if crew:
                     meta_parts.append(f"Экипаж: {crew}")
 
-                star_txt = "! *"
-                star_w = (int(draw.textlength(star_txt, font=f_pill)) + 16) if ev.get("has_asterisk") else 0
-                star_reserved = (star_w + 14) if star_w else 0
-
                 meta_txt = _truncate_to_width(
-                    draw, "  •  ".join(meta_parts), f_meta, right_x - content_x - star_reserved
+                    draw, "  •  ".join(meta_parts), f_meta, right_x - content_x
                 )
                 draw.text((content_x, iy + ch - 31), meta_txt, font=f_meta, fill=TEXT_MUTED, anchor="lt")
-
-                if ev.get("has_asterisk"):
-                    draw.rounded_rectangle(
-                        [right_x - star_w, iy + ch - 37, right_x, iy + ch - 11],
-                        radius=6,
-                        fill=RED,
-                    )
-                    draw.text((right_x - star_w // 2, iy + ch - 24), star_txt, font=f_pill, fill=TEXT_WHITE, anchor="mm")
 
             else:
                 # Обычное событие ("event"), полётный день командировки ("trip_flight"), или fallback
@@ -781,6 +773,7 @@ def _render_single_page(groups: List[dict], title: str, subtitle: str, page_labe
                         cursor_x += tw + 8
 
                 note_txt, is_weekly_rest = format_comment_note(ev.get("comment", ""))
+                show_note = bool(note_txt) and (not is_trip_card or trip_day == 1)
 
                 # Бейдж "ПАСС. (П)" если перелёт пассажиром
                 if pass_badge:
@@ -790,8 +783,8 @@ def _render_single_page(groups: List[dict], title: str, subtitle: str, page_labe
                         draw.text((cursor_x + pw // 2, tcy), pass_badge, font=f_pill, fill=BG_COLOR, anchor="mm")
                         cursor_x += pw + 8
 
-                # Бейдж "42ч отдых" для еженедельного отдыха
-                if is_weekly_rest:
+                # Бейдж "42ч отдых" для еженедельного отдыха (у командировки — только в 1-й день)
+                if is_weekly_rest and show_note:
                     wrest_lbl = "42ч отдых"
                     ww = int(draw.textlength(wrest_lbl, font=f_pill)) + 18
                     if cursor_x + ww <= right_pill_left:
@@ -806,8 +799,8 @@ def _render_single_page(groups: List[dict], title: str, subtitle: str, page_labe
                     draw.text((content_x, ry), rline_fit, font=f_route, fill=TEXT_WHITE, anchor="lt")
                     ry += 26
 
-                # Отдельная строка примечания (чтобы не вытеснять экипаж и не резаться)
-                if note_txt:
+                # Отдельная строка примечания (у командировки — только в начале, день 1)
+                if show_note:
                     note_line = _truncate_to_width(draw, f"Прим.: {note_txt}", f_note, right_x - content_x)
                     draw.text((content_x, ry + 6), note_line, font=f_note, fill=GREEN_SOFT if is_weekly_rest else TEXT_LIGHT, anchor="lt")
 
@@ -832,8 +825,9 @@ def _render_single_page(groups: List[dict], title: str, subtitle: str, page_labe
                 if crew:
                     bottom_parts.append(f"Экипаж: {crew}")
 
+                show_star = bool(ev.get("has_asterisk")) and not is_trip_card
                 star_txt = "! *"
-                star_w = (int(draw.textlength(star_txt, font=f_pill)) + 16) if ev.get("has_asterisk") else 0
+                star_w = (int(draw.textlength(star_txt, font=f_pill)) + 16) if show_star else 0
                 star_reserved = (star_w + 14) if star_w else 0
 
                 sep_str = " • " if (kind == "trip_fallback" and trip_day > 1) else "  •  "
@@ -842,8 +836,8 @@ def _render_single_page(groups: List[dict], title: str, subtitle: str, page_labe
                 )
                 draw.text((content_x, iy + ch - 33), meta_line, font=f_meta, fill=TEXT_WHITE, anchor="lt")
 
-                # Отметка об изменении (*)
-                if ev.get("has_asterisk"):
+                # Отметка об изменении (*) — только для одиночных событий, без красной плашки у командировки
+                if show_star:
                     draw.rounded_rectangle(
                         [right_x - star_w, iy + ch - 37, right_x, iy + ch - 11],
                         radius=6,
