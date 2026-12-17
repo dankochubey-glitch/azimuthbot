@@ -1,7 +1,9 @@
 import asyncio
 import calendar
+import html
 import json
 import logging
+import math
 import os
 import sqlite3
 from datetime import date, datetime, timedelta, timezone
@@ -45,6 +47,9 @@ DEFAULT_PASSWORD = os.getenv("SKYLC_PASSWORD", "")
 CHECK_INTERVAL = int(os.getenv("CHECK_INTERVAL_MINUTES", "30"))
 DB_PATH = os.path.join(os.getenv("DATA_DIR", "."), "schedule.db")
 
+BUTTONS_PER_PAGE = 8
+MAX_HISTORY_PER_USER = 30
+
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger(__name__)
 
@@ -61,6 +66,21 @@ EVENT_TYPE_LABELS = {
     14: "🌴 Отпуск",
     5: "⏳ Резерв",
 }
+
+# Блокировки на пользователя: исключают гонку между автопроверкой и кнопкой «Проверить сейчас»
+USER_LOCKS: Dict[int, asyncio.Lock] = {}
+
+
+def get_user_lock(tg_user_id: int) -> asyncio.Lock:
+    lock = USER_LOCKS.get(tg_user_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        USER_LOCKS[tg_user_id] = lock
+    return lock
+
+
+def esc(val: object) -> str:
+    return html.escape(str(val or ""), quote=False)
 
 
 class AuthStates(StatesGroup):
@@ -95,6 +115,14 @@ def init_db():
                 removed_at TEXT NOT NULL,
                 data_json TEXT NOT NULL,
                 PRIMARY KEY (tg_user_id, uid)
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS change_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                tg_user_id INTEGER NOT NULL,
+                created_at TEXT NOT NULL,
+                summary_html TEXT NOT NULL
             )
         """)
 
@@ -161,6 +189,7 @@ def upsert_user(tg_user_id: int, login: str, password: str, initialized: bool = 
 
 def delete_user(tg_user_id: int):
     with sqlite3.connect(DB_PATH) as conn:
+        conn.execute("DELETE FROM change_history WHERE tg_user_id = ?", (tg_user_id,))
         conn.execute("DELETE FROM recent_removals WHERE tg_user_id = ?", (tg_user_id,))
         conn.execute("DELETE FROM user_events WHERE tg_user_id = ?", (tg_user_id,))
         conn.execute("DELETE FROM users WHERE tg_user_id = ?", (tg_user_id,))
@@ -196,6 +225,36 @@ def save_single_user_event(tg_user_id: int, event: dict):
         )
 
 
+def append_change_history(tg_user_id: int, blocks: List[str]):
+    if not blocks:
+        return
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M")
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.executemany(
+            "INSERT INTO change_history (tg_user_id, created_at, summary_html) VALUES (?, ?, ?)",
+            [(tg_user_id, now_iso, b) for b in blocks],
+        )
+        conn.execute("""
+            DELETE FROM change_history
+            WHERE tg_user_id = ?
+              AND id NOT IN (
+                  SELECT id FROM change_history
+                  WHERE tg_user_id = ?
+                  ORDER BY id DESC
+                  LIMIT ?
+              )
+        """, (tg_user_id, tg_user_id, MAX_HISTORY_PER_USER))
+
+
+def load_change_history(tg_user_id: int, limit: int = 15) -> List[Tuple[str, str]]:
+    with sqlite3.connect(DB_PATH) as conn:
+        rows = conn.execute(
+            "SELECT created_at, summary_html FROM change_history WHERE tg_user_id = ? ORDER BY id DESC LIMIT ?",
+            (tg_user_id, limit),
+        ).fetchall()
+        return [(r[0], r[1]) for r in rows]
+
+
 def load_recent_removals(tg_user_id: int) -> Dict[str, dict]:
     cutoff = (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat()
     with sqlite3.connect(DB_PATH) as conn:
@@ -229,6 +288,50 @@ def save_recent_removals(tg_user_id: int, removals_map: Dict[str, dict], newly_r
             )
 
 
+def _merge_missing_legs(old_events: Dict[str, dict], new_events: Dict[str, dict]) -> None:
+    """Если AJAX для рейса временно не ответил, сохраняем прошлые леги, когда основные поля не менялись."""
+    for uid, new_ev in new_events.items():
+        if new_ev.get("plan_type") != 1 or new_ev.get("legs"):
+            continue
+        old_ev = old_events.get(uid)
+        if not old_ev or not old_ev.get("legs"):
+            continue
+        if (
+            old_ev.get("plan_start") == new_ev.get("plan_start")
+            and old_ev.get("plan_end") == new_ev.get("plan_end")
+            and (old_ev.get("route") or "") == (new_ev.get("route") or "")
+        ):
+            new_ev["legs"] = old_ev["legs"]
+            if new_ev.get("flight_minutes") is None:
+                new_ev["flight_minutes"] = old_ev.get("flight_minutes")
+            if new_ev.get("ground_minutes") is None:
+                new_ev["ground_minutes"] = old_ev.get("ground_minutes")
+
+
+def _is_suspicious_empty_response(old_events: Dict[str, dict], new_events: Dict[str, dict]) -> bool:
+    """Предохранитель от пустого или оборванного ответа SkyLC (защита от массовых ложных удалений)."""
+    first_curr = datetime.now(timezone.utc).date().replace(day=1)
+    first_curr_str = first_curr.strftime("%Y-%m-%d 00:00")
+
+    def _count_active(ev_map: Dict[str, dict]) -> int:
+        cnt = 0
+        for ev in ev_map.values():
+            p_end = ev.get("plan_end") or ev.get("plan_start") or ""
+            if p_end >= first_curr_str:
+                cnt += 1
+        return cnt
+
+    old_active = _count_active(old_events)
+    new_active = _count_active(new_events)
+
+    if old_active >= 4 and new_active == 0:
+        return True
+    if old_active >= 10 and new_active < int(old_active * 0.25):
+        return True
+    return False
+
+
+# --- Форматирование diff (включая леги внутри командировок) ---
 def fmt_date_short(dt: datetime) -> str:
     return f"{dt.day:02d} {MONTHS_RU[dt.month]} ({WEEKDAYS_RU[dt.weekday()]})"
 
@@ -248,6 +351,14 @@ def fmt_time_range(ev: dict) -> str:
     return f"{st.strftime('%H:%M')} — {en.strftime('%d.%m %H:%M')} ({dur})"
 
 
+def _fmt_leg_span(dep_str: str, arr_str: str) -> str:
+    dep_dt = parse_dt(dep_str)
+    arr_dt = parse_dt(arr_str)
+    if dep_dt.date() == arr_dt.date():
+        return f"{dep_dt.strftime('%d.%m %H:%M')} — {arr_dt.strftime('%H:%M')}"
+    return f"{dep_dt.strftime('%d.%m %H:%M')} — {arr_dt.strftime('%d.%m %H:%M')}"
+
+
 def _event_label(ev: dict) -> str:
     kind = EVENT_TYPE_LABELS.get(ev.get("plan_type", 1), "📌 Событие")
     route = ev.get("route") or ""
@@ -256,7 +367,7 @@ def _event_label(ev: dict) -> str:
         desc = f"{title} • {route}"
     else:
         desc = route or title
-    return f"{kind}: {desc}".strip(": ")
+    return esc(f"{kind}: {desc}".strip(": "))
 
 
 def _format_shift_delta(old_st: datetime, new_st: datetime) -> str:
@@ -265,6 +376,49 @@ def _format_shift_delta(old_st: datetime, new_st: datetime) -> str:
         return ""
     sign = "+" if delta_mins > 0 else "-"
     return f" (сдвиг <code>{sign}{fmt_minutes(abs(delta_mins))}</code>)"
+
+
+def _diff_legs(old_ev: dict, new_ev: dict) -> List[str]:
+    """Сравнивает внутренние леги рейса/командировки поэлементно."""
+    old_legs = old_ev.get("legs") or []
+    new_legs = new_ev.get("legs") or []
+    if not old_legs or not new_legs:
+        return []
+
+    diffs: List[str] = []
+    if len(old_legs) != len(new_legs):
+        diffs.append(
+            f"   🧩 Изменилось число легов: <s>{len(old_legs)}</s> → <b>{len(new_legs)}</b>"
+        )
+        return diffs
+
+    for idx, (ol, nl) in enumerate(zip(old_legs, new_legs), start=1):
+        leg_notes = []
+        if ol.get("dep") != nl.get("dep") or ol.get("arr") != nl.get("arr"):
+            shift_s = ""
+            if ol.get("dep") and nl.get("dep"):
+                shift_s = _format_shift_delta(parse_dt(ol["dep"]), parse_dt(nl["dep"]))
+            leg_notes.append(
+                f"время{shift_s}: <code>{_fmt_leg_span(ol['dep'], ol['arr'])}</code> → "
+                f"<code>{_fmt_leg_span(nl['dep'], nl['arr'])}</code>"
+            )
+        if (ol.get("route") or "") != (nl.get("route") or ""):
+            leg_notes.append(f"маршрут: <s>{esc(ol.get('route') or '—')}</s> → <b>{esc(nl.get('route') or '—')}</b>")
+        if (ol.get("flight_no") or "") != (nl.get("flight_no") or ""):
+            leg_notes.append(f"рейс: <s>{esc(ol.get('flight_no') or '—')}</s> → <b>{esc(nl.get('flight_no') or '—')}</b>")
+
+        # Проверка изменения цели полёта (Р ↔ П пассажиром), только если оба снимка уже знают поле
+        if "is_passenger" in ol and "is_passenger" in nl:
+            if bool(ol.get("is_passenger")) != bool(nl.get("is_passenger")):
+                old_p = "П (пасс.)" if ol.get("is_passenger") else (ol.get("purpose") or "Р")
+                new_p = "П (пасс.)" if nl.get("is_passenger") else (nl.get("purpose") or "Р")
+                leg_notes.append(f"цель: <s>{esc(old_p)}</s> → <b>{esc(new_p)}</b>")
+
+        if leg_notes:
+            f_tag = f" {esc(nl.get('flight_no'))}" if nl.get("flight_no") else ""
+            diffs.append(f"   🔹 <b>Лег {idx}{f_tag}</b> ({esc(nl.get('route') or '')}): " + "; ".join(leg_notes))
+
+    return diffs
 
 
 def _events_match_for_replacement(old_ev: dict, new_ev: dict) -> Optional[float]:
@@ -330,7 +484,7 @@ def compute_diff(
             st_dt = parse_dt(add_ev["plan_start"])
             affected_dates.append(st_dt.date())
             crew = clean_crew_names(add_ev.get("pilots", ""), add_ev.get("tab_no", ""))
-            crew_line = f"\n   👥 Экипаж: {crew}" if crew else ""
+            crew_line = f"\n   👥 Экипаж: {esc(crew)}" if crew else ""
             block = (
                 f"🔄 <b>Замена | {fmt_date_short(st_dt)}</b>\n"
                 f"   ❌ Было: <code>{fmt_time_range(old_ev)}</code> | {_event_label(old_ev)}\n"
@@ -357,7 +511,7 @@ def compute_diff(
             st_dt = parse_dt(add_ev["plan_start"])
             affected_dates.append(st_dt.date())
             crew = clean_crew_names(add_ev.get("pilots", ""), add_ev.get("tab_no", ""))
-            crew_line = f"\n   👥 Экипаж: {crew}" if crew else ""
+            crew_line = f"\n   👥 Экипаж: {esc(crew)}" if crew else ""
             block = (
                 f"🔄 <b>Замена (вместо снятого ранее) | {fmt_date_short(st_dt)}</b>\n"
                 f"   ❌ Было: <code>{fmt_time_range(old_ev)}</code> | {_event_label(old_ev)}\n"
@@ -381,7 +535,7 @@ def compute_diff(
         st_dt = parse_dt(new_ev["plan_start"])
         affected_dates.append(st_dt.date())
         crew = clean_crew_names(new_ev.get("pilots", ""), new_ev.get("tab_no", ""))
-        crew_line = f"\n   👥 Экипаж: {crew}" if crew else ""
+        crew_line = f"\n   👥 Экипаж: {esc(crew)}" if crew else ""
         block = (
             f"➕ <b>Добавлено | {fmt_date_short(st_dt)}</b>\n"
             f"   🕒 <code>{fmt_time_range(new_ev)}</code>\n"
@@ -413,31 +567,34 @@ def compute_diff(
 
         if (old_ev.get("route") or "") != (new_ev.get("route") or ""):
             diffs.append(
-                f"   📍 Маршрут: <s>{old_ev.get('route') or '—'}</s> → <b>{new_ev.get('route') or '—'}</b>"
+                f"   📍 Маршрут: <s>{esc(old_ev.get('route') or '—')}</s> → <b>{esc(new_ev.get('route') or '—')}</b>"
             )
 
         if (old_ev.get("title") or "") != (new_ev.get("title") or ""):
             diffs.append(
-                f"   🔢 Рейс / код: <s>{old_ev.get('title') or '—'}</s> → <b>{new_ev.get('title') or '—'}</b>"
+                f"   🔢 Рейс / код: <s>{esc(old_ev.get('title') or '—')}</s> → <b>{esc(new_ev.get('title') or '—')}</b>"
             )
+
+        # Поэлементное сравнение легов внутри рейса или многодневной командировки
+        diffs.extend(_diff_legs(old_ev, new_ev))
 
         old_crew = clean_crew_names(old_ev.get("pilots", ""), old_ev.get("tab_no", ""))
         new_crew = clean_crew_names(new_ev.get("pilots", ""), new_ev.get("tab_no", ""))
         if old_crew != new_crew:
             diffs.append(
-                f"   👥 Экипаж: <s>{old_crew or '—'}</s> → <b>{new_crew or '—'}</b>"
+                f"   👥 Экипаж: <s>{esc(old_crew or '—')}</s> → <b>{esc(new_crew or '—')}</b>"
             )
 
         old_ac = " ".join(filter(None, [old_ev.get("plane_type"), old_ev.get("bort")])).strip()
         new_ac = " ".join(filter(None, [new_ev.get("plane_type"), new_ev.get("bort")])).strip()
         if old_ac != new_ac and (old_ac or new_ac):
             diffs.append(
-                f"   🛩 Борт: <s>{old_ac or '—'}</s> → <b>{new_ac or '—'}</b>"
+                f"   🛩 Борт: <s>{esc(old_ac or '—')}</s> → <b>{esc(new_ac or '—')}</b>"
             )
 
         if (old_ev.get("comment") or "") != (new_ev.get("comment") or ""):
             diffs.append(
-                f"   💬 Примечание: <b>{new_ev.get('comment') or 'удалено'}</b>"
+                f"   💬 Примечание: <b>{esc(new_ev.get('comment') or 'удалено')}</b>"
             )
 
         if not old_ev.get("has_asterisk") and new_ev.get("has_asterisk"):
@@ -455,11 +612,176 @@ def compute_diff(
     return [b for _, b in records], sorted(set(affected_dates))
 
 
+# --- Экспорт расписания в календарь (.ics, RFC 5545, без напоминаний) ---
+def _ics_escape(text: str) -> str:
+    return (
+        (text or "")
+        .replace("\\", "\\\\")
+        .replace("\r\n", "\n")
+        .replace("\r", "\n")
+        .replace("\n", "\\n")
+        .replace(";", "\\;")
+        .replace(",", "\\,")
+    )
+
+
+def _ics_fold(line: str) -> str:
+    raw = line.encode("utf-8")
+    if len(raw) <= 75:
+        return line
+    chunks = []
+    cur = ""
+    cur_bytes = 0
+    limit = 75
+    for ch in line:
+        b = len(ch.encode("utf-8"))
+        if cur_bytes + b > limit:
+            chunks.append(cur)
+            cur = " " + ch
+            cur_bytes = 1 + b
+        else:
+            cur += ch
+            cur_bytes += b
+    if cur:
+        chunks.append(cur)
+    return "\r\n".join(chunks)
+
+
+def build_ics_bytes(events: Dict[str, dict]) -> bytes:
+    now_stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    first_curr = datetime.now(timezone.utc).date().replace(day=1)
+    first_curr_dt = datetime(first_curr.year, first_curr.month, first_curr.day)
+
+    lines = [
+        "BEGIN:VCALENDAR",
+        "VERSION:2.0",
+        "PRODID:-//SkyLC Monitor//Azimuth Schedule//RU",
+        "CALSCALE:GREGORIAN",
+        "METHOD:PUBLISH",
+        "X-WR-CALNAME:Расписание Азимут (SkyLC)",
+        "X-WR-TIMEZONE:UTC",
+    ]
+
+    sorted_events = sorted(
+        [ev for ev in events.values() if ev.get("plan_start")],
+        key=lambda x: x["plan_start"],
+    )
+
+    for ev in sorted_events:
+        st = parse_dt(ev["plan_start"])
+        en = parse_dt(ev["plan_end"] or ev["plan_start"])
+        if en < first_curr_dt:
+            continue
+
+        ptype = ev.get("plan_type", 1)
+        uid_base = ev["uid"]
+        crew = clean_crew_names(ev.get("pilots", ""), ev.get("tab_no", ""))
+        ac = " ".join(filter(None, [ev.get("plane_type"), ev.get("bort")])).strip()
+
+        def _add_vevent(v_uid: str, summary: str, dt_start_line: str, dt_end_line: str, desc_lines: List[str]):
+            lines.append("BEGIN:VEVENT")
+            lines.append(f"UID:{v_uid}@skylc-monitor")
+            lines.append(f"DTSTAMP:{now_stamp}")
+            lines.append(dt_start_line)
+            lines.append(dt_end_line)
+            lines.append(_ics_fold(f"SUMMARY:{_ics_escape(summary)}"))
+            desc = "\n".join(x for x in desc_lines if x)
+            if desc:
+                lines.append(_ics_fold(f"DESCRIPTION:{_ics_escape(desc)}"))
+            lines.append("END:VEVENT")
+
+        if ptype in (4, 14):
+            end_vac_date = (en - timedelta(minutes=1)).date() if en > st else en.date()
+            excl_end = end_vac_date + timedelta(days=1)
+            _add_vevent(
+                uid_base,
+                f"🌴 {ev.get('title') or 'Отпуск'}",
+                f"DTSTART;VALUE=DATE:{st.strftime('%Y%m%d')}",
+                f"DTEND;VALUE=DATE:{excl_end.strftime('%Y%m%d')}",
+                [ev.get("comment") or ""],
+            )
+        elif ptype == 1 and is_multiday_trip(ev):
+            # Общий блок командировки + отдельные события по каждому легу
+            legs = sorted(ev.get("legs") or [], key=lambda l: l.get("dep", ""))
+            desc = [
+                f"Маршрут: {ev.get('route') or ev.get('title') or ''}",
+                f"Рейсы: {ev.get('title')}" if ev.get("title") else "",
+                f"Экипаж: {crew}" if crew else "",
+                f"ВС: {ac}" if ac else "",
+                ev.get("comment") or "",
+            ]
+            _add_vevent(
+                uid_base,
+                f"🧳 Команд.: {ev.get('route') or ev.get('title') or ''}",
+                f"DTSTART:{st.strftime('%Y%m%dT%H%M00Z')}",
+                f"DTEND:{en.strftime('%Y%m%dT%H%M00Z')}",
+                desc,
+            )
+            for leg in legs:
+                ld = parse_dt(leg["dep"])
+                la = parse_dt(leg["arr"])
+                is_p = bool(leg.get("is_passenger"))
+                tag = "🚶 [П]" if is_p else "✈️"
+                f_no = f" {leg['flight_no']}" if leg.get("flight_no") else ""
+                l_desc = [
+                    f"Командировка {ev.get('route') or ''}",
+                    "Цель полёта: Пассажиром (П)" if is_p else (f"Цель полёта: {leg.get('purpose')}" if leg.get("purpose") else ""),
+                    f"Экипаж: {crew}" if crew else "",
+                    f"ВС: {leg.get('ac_type') or ac}" if (leg.get("ac_type") or ac) else "",
+                ]
+                _add_vevent(
+                    f"{uid_base}-leg{leg['num']}",
+                    f"{tag}{f_no} {leg.get('route') or ''}",
+                    f"DTSTART:{ld.strftime('%Y%m%dT%H%M00Z')}",
+                    f"DTEND:{la.strftime('%Y%m%dT%H%M00Z')}",
+                    l_desc,
+                )
+        else:
+            legs = sorted(ev.get("legs") or [], key=lambda l: l.get("dep", ""))
+            if ptype == 1:
+                all_pass = bool(legs) and all(l.get("is_passenger") for l in legs)
+                prefix = "🚶 [П] " if all_pass else "✈️ "
+                summary = f"{prefix}{ev.get('title') + ' ' if ev.get('title') else ''}{ev.get('route') or ''}".strip()
+            elif ptype == 3:
+                summary = f"📚 {ev.get('title') or 'Подготовка'}{' • ' + ev['route'] if ev.get('route') else ''}"
+            elif ptype == 5:
+                summary = f"⏳ {ev.get('title') or 'Резерв'}{' • ' + ev['route'] if ev.get('route') else ''}"
+            else:
+                summary = f"{ev.get('title') or ''} {ev.get('route') or ''}".strip() or "Событие SkyLC"
+
+            desc = []
+            for leg in legs:
+                ld = parse_dt(leg["dep"])
+                la = parse_dt(leg["arr"])
+                p_mark = " [П]" if leg.get("is_passenger") else ""
+                f_no = f"{leg['flight_no']} " if leg.get("flight_no") else ""
+                desc.append(f"Лег {leg['num']}: {f_no}{leg['route']} {ld.strftime('%H:%M')}-{la.strftime('%H:%M')} UTC{p_mark}")
+            if crew:
+                desc.append(f"Экипаж: {crew}")
+            if ac:
+                desc.append(f"ВС: {ac}")
+            if ev.get("comment"):
+                desc.append(ev["comment"])
+
+            _add_vevent(
+                uid_base,
+                summary,
+                f"DTSTART:{st.strftime('%Y%m%dT%H%M00Z')}",
+                f"DTEND:{en.strftime('%Y%m%dT%H%M00Z')}",
+                desc,
+            )
+
+    lines.append("END:VCALENDAR")
+    return ("\r\n".join(lines) + "\r\n").encode("utf-8")
+
+
+# --- Клавиатуры и постраничные inline-кнопки рейсов ---
 def main_keyboard() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
         keyboard=[
             [KeyboardButton(text="📅 Ближайшие 7 дней"), KeyboardButton(text="🔄 Проверить сейчас")],
             [KeyboardButton(text="🗓 Текущий месяц"), KeyboardButton(text="⏭ Следующий месяц")],
+            [KeyboardButton(text="📜 История правок"), KeyboardButton(text="📆 Экспорт (.ics)")],
             [KeyboardButton(text="👤 Аккаунт SkyLC")],
         ],
         resize_keyboard=True,
@@ -475,21 +797,51 @@ def account_inline_keyboard() -> InlineKeyboardMarkup:
     )
 
 
-def build_flights_inline_keyboard(flight_events: List[dict]) -> Optional[InlineKeyboardMarkup]:
+def build_flights_inline_keyboard(
+    flight_events: List[dict],
+    start_date: date,
+    end_date: date,
+    page: int = 0,
+) -> Optional[InlineKeyboardMarkup]:
     if not flight_events:
         return None
+
+    total_pages = max(1, math.ceil(len(flight_events) / BUTTONS_PER_PAGE))
+    page = max(0, min(page, total_pages - 1))
+    slice_events = flight_events[page * BUTTONS_PER_PAGE : (page + 1) * BUTTONS_PER_PAGE]
+
     buttons = []
-    for ev in flight_events[:30]:
+    for ev in slice_events:
         st = parse_dt(ev["plan_start"])
-        icon = "🧳" if is_multiday_trip(ev) else "✈️"
+        legs = ev.get("legs") or []
+        all_pass = bool(legs) and all(l.get("is_passenger") for l in legs)
+        if is_multiday_trip(ev):
+            icon = "🧳"
+        elif all_pass:
+            icon = "🚶"
+        else:
+            icon = "✈️"
+
         route_short = (ev.get("route") or ev.get("title") or "").replace(" // ", " / ")
-        if len(route_short) > 26:
-            route_short = route_short[:25] + "…"
+        if len(route_short) > 22:
+            route_short = route_short[:21] + "…"
         label = f"{icon} {st.day:02d} {MONTHS_RU[st.month]} • {route_short}"
         buttons.append(InlineKeyboardButton(text=label, callback_data=f"leg:{ev['uid']}"))
 
-    per_row = 2 if len(buttons) > 6 else 1
+    per_row = 2 if len(buttons) > 4 else 1
     rows = [buttons[i : i + per_row] for i in range(0, len(buttons), per_row)]
+
+    if total_pages > 1:
+        s_str = start_date.strftime("%Y%m%d")
+        e_str = end_date.strftime("%Y%m%d")
+        nav_row = []
+        if page > 0:
+            nav_row.append(InlineKeyboardButton(text="◀ Назад", callback_data=f"lp:{s_str}:{e_str}:{page - 1}"))
+        nav_row.append(InlineKeyboardButton(text=f"{page + 1}/{total_pages}", callback_data="noop"))
+        if page < total_pages - 1:
+            nav_row.append(InlineKeyboardButton(text="Вперёд ▶", callback_data=f"lp:{s_str}:{e_str}:{page + 1}"))
+        rows.append(nav_row)
+
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -499,7 +851,7 @@ def format_legs_message(ev: dict) -> str:
     total_dur = max(0, int((en - st).total_seconds() // 60))
 
     header_icon = "🧳 <b>Детали командировки</b>" if is_multiday_trip(ev) else "✈️ <b>Детали рейса</b>"
-    route_full = ev.get("route") or ev.get("title") or ""
+    route_full = esc(ev.get("route") or ev.get("title") or "")
     lines = [
         f"{header_icon} | <b>{fmt_date_short(st)}</b>",
         f"📍 <b>{route_full}</b>",
@@ -507,7 +859,7 @@ def format_legs_message(ev: dict) -> str:
         "",
     ]
 
-    legs = ev.get("legs") or []
+    legs = sorted(ev.get("legs") or [], key=lambda l: l.get("dep", ""))
     if not legs:
         lines.append("<i>Подробная разбивка по легам недоступна для этого события.</i>")
     else:
@@ -524,10 +876,11 @@ def format_legs_message(ev: dict) -> str:
             else:
                 t_str = f"{l_dep.strftime('%d.%m %H:%M')} — {l_arr.strftime('%d.%m %H:%M')}"
 
-            f_no = f" ({leg['flight_no']})" if leg.get("flight_no") else ""
+            f_no = f" ({esc(leg['flight_no'])})" if leg.get("flight_no") else ""
+            pass_tag = "  🚶 <b>Пассажиром (П)</b>" if leg.get("is_passenger") else ""
             dur_str = fmt_minutes(leg.get("duration_mins", 0))
             lines.append(
-                f"<b>Лег {leg['num']}{f_no}:</b> {leg['route']}\n"
+                f"<b>Лег {leg['num']}{f_no}:</b> {esc(leg['route'])}{pass_tag}\n"
                 f"   🛫 <code>{t_str}</code> UTC (<b>{dur_str}</b>)"
             )
 
@@ -542,10 +895,12 @@ def format_legs_message(ev: dict) -> str:
 
     crew = clean_crew_names(ev.get("pilots", ""), ev.get("tab_no", ""))
     if crew:
-        lines.append(f"👥 Экипаж: {crew}")
+        lines.append(f"👥 Экипаж: {esc(crew)}")
     ac = " ".join(filter(None, [ev.get("plane_type"), ev.get("bort")])).strip()
     if ac:
-        lines.append(f"🛩 ВС: {ac}")
+        lines.append(f"🛩 ВС: {esc(ac)}")
+    if ev.get("comment"):
+        lines.append(f"💬 Примечание: {esc(ev['comment'])}")
 
     return "\n".join(lines)
 
@@ -556,8 +911,13 @@ async def send_images(
     images: List[bytes],
     prefix: str,
     flight_events: Optional[List[dict]] = None,
+    start_date: Optional[date] = None,
+    end_date: Optional[date] = None,
 ):
-    inline_kb = build_flights_inline_keyboard(flight_events or [])
+    inline_kb = None
+    if flight_events and start_date and end_date:
+        inline_kb = build_flights_inline_keyboard(flight_events, start_date, end_date, page=0)
+
     if len(images) == 1:
         photo = BufferedInputFile(images[0], filename=f"{prefix}.png")
         caption = "👇 Нажмите на рейс, чтобы открыть леги:" if inline_kb else None
@@ -596,68 +956,101 @@ async def send_long_html(bot: Bot, chat_id: int, header: str, blocks: List[str])
 
 async def check_single_user(bot: Bot, user: dict, manual: bool = False):
     tg_id = user["tg_user_id"]
-    parser = SkyLCParser(user["login"], user["password"])
-    try:
-        new_events = await parser.fetch_two_months()
-        initialized, old_events = load_user_snapshot(tg_id)
+    lock = get_user_lock(tg_id)
 
-        if not initialized:
-            save_user_snapshot(tg_id, new_events)
-            await bot.send_message(
-                tg_id,
-                f"✅ Мониторинг SkyLC (<code>{user['login']}</code>, UTC) запущен.\n"
-                f"Событий загружено: <b>{len(new_events)}</b>.",
-                reply_markup=main_keyboard(),
-            )
-            return
-
-        changes, affected_dates = compute_diff(tg_id, old_events, new_events)
-        save_user_snapshot(tg_id, new_events)
-
-        if changes:
-            await send_long_html(bot, tg_id, "🔄 <b>Обнаружены изменения в плане:</b>", changes)
-
-            today = datetime.now(timezone.utc).date()
-            future_dates = [d for d in affected_dates if d >= today]
-            if future_dates and min(future_dates) > today + timedelta(days=6):
-                pic_start = min(future_dates)
-            else:
-                pic_start = today
-            pic_end = pic_start + timedelta(days=6)
-
-            imgs = render_schedule_images(
-                new_events, pic_start, pic_end, "АКТУАЛЬНЫЙ ПЛАН НА 7 ДНЕЙ"
-            )
-            period_flights = get_period_clickable_events(new_events, pic_start, pic_end)
-            await send_images(bot, tg_id, imgs, "week_updated", period_flights)
-        elif manual:
-            now_str = datetime.now(timezone.utc).strftime("%H:%M")
-            await bot.send_message(
-                tg_id,
-                f"✅ Изменений нет (проверено в {now_str} UTC).",
-                reply_markup=main_keyboard(),
-            )
-
-    except SkyLCAuthError:
+    if lock.locked() and manual:
         await bot.send_message(
             tg_id,
-            f"⚠️ Не удалось войти в SkyLC под логином <code>{user['login']}</code> "
-            f"(возможно, сменился пароль). Нажмите <b>«👤 Аккаунт SkyLC»</b>, чтобы обновить данные.",
+            "⏳ Проверка уже выполняется, подождите пару секунд.",
             reply_markup=main_keyboard(),
         )
-    except Exception as e:
-        logger.exception("Error checking schedule for user %s", tg_id)
-        if manual:
-            await bot.send_message(tg_id, f"⚠️ Ошибка при запросе к SkyLC: <code>{e}</code>")
-    finally:
-        await parser.close()
+        return
+
+    async with lock:
+        parser = SkyLCParser(user["login"], user["password"])
+        try:
+            new_events = await parser.fetch_two_months()
+            initialized, old_events = load_user_snapshot(tg_id)
+
+            if not initialized:
+                save_user_snapshot(tg_id, new_events)
+                await bot.send_message(
+                    tg_id,
+                    f"✅ Мониторинг SkyLC (<code>{esc(user['login'])}</code>, UTC) запущен.\n"
+                    f"Событий загружено: <b>{len(new_events)}</b>.",
+                    reply_markup=main_keyboard(),
+                )
+                return
+
+            # Защита от пустого или оборванного ответа SkyLC
+            if _is_suspicious_empty_response(old_events, new_events):
+                logger.warning(
+                    "Suspicious empty/partial response for user %s: old=%d, new=%d",
+                    tg_id, len(old_events), len(new_events),
+                )
+                if manual:
+                    await bot.send_message(
+                        tg_id,
+                        "⚠️ SkyLC вернул пустой или неполный план. Старый снимок сохранён без изменений — попробуйте позже.",
+                        reply_markup=main_keyboard(),
+                    )
+                return
+
+            # Сохраняем старые леги, если для неизменившегося рейса AJAX временно не ответил
+            _merge_missing_legs(old_events, new_events)
+
+            changes, affected_dates = compute_diff(tg_id, old_events, new_events)
+            save_user_snapshot(tg_id, new_events)
+
+            if changes:
+                append_change_history(tg_id, changes)
+                await send_long_html(bot, tg_id, "🔄 <b>Обнаружены изменения в плане:</b>", changes)
+
+                today = datetime.now(timezone.utc).date()
+                future_dates = [d for d in affected_dates if d >= today]
+                if future_dates and min(future_dates) > today + timedelta(days=6):
+                    pic_start = min(future_dates)
+                else:
+                    pic_start = today
+                pic_end = pic_start + timedelta(days=6)
+
+                imgs = render_schedule_images(
+                    new_events, pic_start, pic_end, "АКТУАЛЬНЫЙ ПЛАН НА 7 ДНЕЙ"
+                )
+                period_flights = get_period_clickable_events(new_events, pic_start, pic_end)
+                await send_images(bot, tg_id, imgs, "week_updated", period_flights, pic_start, pic_end)
+            elif manual:
+                now_str = datetime.now(timezone.utc).strftime("%H:%M")
+                await bot.send_message(
+                    tg_id,
+                    f"✅ Изменений нет (проверено в {now_str} UTC).",
+                    reply_markup=main_keyboard(),
+                )
+
+        except SkyLCAuthError:
+            await bot.send_message(
+                tg_id,
+                f"⚠️ Не удалось войти в SkyLC под логином <code>{esc(user['login'])}</code> "
+                f"(возможно, сменился пароль). Нажмите <b>«👤 Аккаунт SkyLC»</b>, чтобы обновить данные.",
+                reply_markup=main_keyboard(),
+            )
+        except Exception as e:
+            logger.exception("Error checking schedule for user %s", tg_id)
+            if manual:
+                await bot.send_message(tg_id, f"⚠️ Ошибка при запросе к SkyLC: <code>{esc(e)}</code>")
+        finally:
+            await parser.close()
 
 
 async def scheduler_loop(bot: Bot):
+    await asyncio.sleep(3)
     while True:
         users = get_all_users()
         for user in users:
-            await check_single_user(bot, user, manual=False)
+            try:
+                await check_single_user(bot, user, manual=False)
+            except Exception:
+                logger.exception("Unhandled scheduler error for user %s", user.get("tg_user_id"))
             await asyncio.sleep(2)
         await asyncio.sleep(CHECK_INTERVAL * 60)
 
@@ -691,7 +1084,7 @@ async def main():
         user = await ensure_registered(message, state)
         if user:
             await message.answer(
-                f"Бот мониторинга SkyLC активен (логин: <code>{user['login']}</code>, время: <b>UTC</b>).",
+                f"Бот мониторинга SkyLC активен (логин: <code>{esc(user['login'])}</code>, время: <b>UTC</b>).",
                 reply_markup=main_keyboard(),
             )
 
@@ -704,11 +1097,15 @@ async def main():
             return
         await message.answer(
             f"👤 <b>Подключённый аккаунт SkyLC</b>\n\n"
-            f"Логин: <code>{user['login']}</code>\n"
+            f"Логин: <code>{esc(user['login'])}</code>\n"
             f"Часовой пояс: <b>UTC</b>\n"
             f"Автопроверка: каждые <b>{CHECK_INTERVAL} мин</b>",
             reply_markup=account_inline_keyboard(),
         )
+
+    @dp.callback_query(F.data == "noop")
+    async def cb_noop(callback: CallbackQuery):
+        await callback.answer()
 
     @dp.callback_query(F.data == "acc_change")
     async def cb_acc_change(callback: CallbackQuery, state: FSMContext):
@@ -738,6 +1135,36 @@ async def main():
         except Exception:
             pass
 
+    @dp.callback_query(F.data.startswith("lp:"))
+    async def cb_leg_page(callback: CallbackQuery):
+        parts = callback.data.split(":")
+        if len(parts) != 4:
+            await callback.answer()
+            return
+        _, s_str, e_str, page_str = parts
+        try:
+            s_date = datetime.strptime(s_str, "%Y%m%d").date()
+            e_date = datetime.strptime(e_str, "%Y%m%d").date()
+            page = int(page_str)
+        except ValueError:
+            await callback.answer()
+            return
+
+        user = get_user(callback.from_user.id)
+        if not user:
+            await callback.answer("Сначала привяжите аккаунт SkyLC.", show_alert=True)
+            return
+
+        _, events = load_user_snapshot(user["tg_user_id"])
+        period_flights = get_period_clickable_events(events, s_date, e_date)
+        kb = build_flights_inline_keyboard(period_flights, s_date, e_date, page=page)
+        await callback.answer()
+        if kb:
+            try:
+                await callback.message.edit_reply_markup(reply_markup=kb)
+            except Exception:
+                pass
+
     @dp.callback_query(F.data.startswith("leg:"))
     async def cb_leg_details(callback: CallbackQuery):
         uid = callback.data.split(":", 1)[1]
@@ -752,8 +1179,10 @@ async def main():
             await callback.answer("Рейс не найден в актуальном плане.", show_alert=True)
             return
 
-        if not ev.get("legs") and ev.get("plan_type") == 1:
-            await callback.answer("Загружаю леги из SkyLC...")
+        legs = ev.get("legs") or []
+        needs_refresh = ev.get("plan_type") == 1 and (not legs or "is_passenger" not in legs[0])
+        if needs_refresh:
+            await callback.answer("Загружаю детали из SkyLC...")
             parser = SkyLCParser(user["login"], user["password"])
             try:
                 await parser.login()
@@ -805,14 +1234,14 @@ async def main():
             save_user_snapshot(message.from_user.id, events)
 
             await status_msg.edit_text(
-                f"✅ Аккаунт <code>{login_text}</code> успешно привязан (время: <b>UTC</b>)!\n"
+                f"✅ Аккаунт <code>{esc(login_text)}</code> успешно привязан (время: <b>UTC</b>)!\n"
                 f"Загружено событий: <b>{len(events)}</b>. Проверка обновлений — каждые <b>{CHECK_INTERVAL} мин</b>."
             )
             today = datetime.now(timezone.utc).date()
             end_date = today + timedelta(days=6)
             imgs = render_schedule_images(events, today, end_date, "РАСПИСАНИЕ НА НЕДЕЛЮ")
             period_flights = get_period_clickable_events(events, today, end_date)
-            await send_images(bot, message.chat.id, imgs, "week_init", period_flights)
+            await send_images(bot, message.chat.id, imgs, "week_init", period_flights, today, end_date)
         except SkyLCAuthError:
             await status_msg.edit_text(
                 "❌ Не удалось войти: неверный логин или пароль от SkyLC.\n"
@@ -820,7 +1249,7 @@ async def main():
             )
         except Exception as e:
             logger.exception("Registration error")
-            await status_msg.edit_text(f"⚠️ Ошибка при подключении к SkyLC: <code>{e}</code>")
+            await status_msg.edit_text(f"⚠️ Ошибка при подключении к SkyLC: <code>{esc(e)}</code>")
         finally:
             await parser.close()
 
@@ -832,6 +1261,39 @@ async def main():
         await message.answer("⏳ Проверяю план в SkyLC...")
         await check_single_user(bot, user, manual=True)
 
+    @dp.message(F.text == "📜 История правок")
+    async def btn_history(message: Message, state: FSMContext):
+        user = await ensure_registered(message, state)
+        if not user:
+            return
+        rows = load_change_history(user["tg_user_id"], limit=15)
+        if not rows:
+            await message.answer(
+                "📜 История правок пока пуста — здесь будут сохраняться последние изменения плана.",
+                reply_markup=main_keyboard(),
+            )
+            return
+        blocks = [f"<i>[{ts} UTC]</i>\n{summary}" for ts, summary in rows]
+        await send_long_html(bot, message.chat.id, "📜 <b>Последние изменения в расписании:</b>", blocks)
+
+    @dp.message(F.text == "📆 Экспорт (.ics)")
+    async def btn_export_ics(message: Message, state: FSMContext):
+        user = await ensure_registered(message, state)
+        if not user:
+            return
+        _, events = load_user_snapshot(user["tg_user_id"])
+        if not events:
+            await message.answer("Нет данных для экспорта.", reply_markup=main_keyboard())
+            return
+        ics_bytes = build_ics_bytes(events)
+        doc = BufferedInputFile(ics_bytes, filename="azimuth_schedule.ics")
+        await bot.send_document(
+            message.chat.id,
+            document=doc,
+            caption="📆 Файл календаря (UTC). Откройте его на телефоне, чтобы импортировать рейсы в Google или Apple Calendar.",
+            reply_markup=main_keyboard(),
+        )
+
     @dp.message(F.text == "📅 Ближайшие 7 дней")
     async def btn_week(message: Message, state: FSMContext):
         user = await ensure_registered(message, state)
@@ -842,7 +1304,7 @@ async def main():
         end_date = today + timedelta(days=6)
         imgs = render_schedule_images(events, today, end_date, "РАСПИСАНИЕ НА НЕДЕЛЮ")
         period_flights = get_period_clickable_events(events, today, end_date)
-        await send_images(bot, message.chat.id, imgs, "week", period_flights)
+        await send_images(bot, message.chat.id, imgs, "week", period_flights, today, end_date)
 
     @dp.message(F.text == "🗓 Текущий месяц")
     async def btn_curr_month(message: Message, state: FSMContext):
@@ -857,7 +1319,7 @@ async def main():
         title = f"ПЛАН НА {MONTHS_NOM_UP[today.month]} {today.year}"
         imgs = render_schedule_images(events, start_date, end_date, title)
         period_flights = get_period_clickable_events(events, start_date, end_date)
-        await send_images(bot, message.chat.id, imgs, "curr_month", period_flights)
+        await send_images(bot, message.chat.id, imgs, "curr_month", period_flights, start_date, end_date)
 
     @dp.message(F.text == "⏭ Следующий месяц")
     async def btn_next_month(message: Message, state: FSMContext):
@@ -875,7 +1337,7 @@ async def main():
         title = f"ПЛАН НА {MONTHS_NOM_UP[start_date.month]} {start_date.year}"
         imgs = render_schedule_images(events, start_date, end_date, title)
         period_flights = get_period_clickable_events(events, start_date, end_date)
-        await send_images(bot, message.chat.id, imgs, "next_month", period_flights)
+        await send_images(bot, message.chat.id, imgs, "next_month", period_flights, start_date, end_date)
 
     bg_task = asyncio.create_task(scheduler_loop(bot))
     try:
