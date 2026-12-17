@@ -1,11 +1,14 @@
 import asyncio
 import html
 import json
+import logging
 import re
 from datetime import datetime, date, timedelta, timezone
 from typing import Dict, List, Optional, Tuple
 import httpx
 from bs4 import BeautifulSoup
+
+logger = logging.getLogger(__name__)
 
 BASE_URL = "https://links.azimuth.ru"
 DEFAULT_WORKPLAN_URL = f"{BASE_URL}/workplan/sm-46"
@@ -142,17 +145,71 @@ class SkyLCParser:
 
     @classmethod
     def _extract_modal_comment(cls, soup: BeautifulSoup) -> str:
-        # В модальном окне OpenSky под таблицей есть поле "Комментарий"
-        textarea = soup.find("textarea")
-        if textarea:
-            val = cls._clean_text(textarea.get_text(" ", strip=True))
-            if val:
+        """Извлекает поле 'Комментарий' / 'Примечание' из модального окна OpenSky."""
+        junk_markers = (
+            "щелкните по строке",
+            "щёлкните по строке",
+            "полетное задание",
+            "полётное задание",
+            "дополнительная информация",
+        )
+
+        def _is_valid_comment(val: str) -> bool:
+            if not val or len(val) > 300:
+                return False
+            low = val.lower()
+            if low in ("комментарий", "примечание", "-", "—", "нет"):
+                return False
+            return not any(m in low for m in junk_markers)
+
+        def _read_el_value(el) -> str:
+            if el.name == "textarea":
+                return cls._clean_text(el.get_text(" ", strip=True) or el.get("value"))
+            if el.name == "input":
+                return cls._clean_text(el.get("value"))
+            inner_field = el.find(["textarea", "input"])
+            if inner_field:
+                v = (
+                    inner_field.get_text(" ", strip=True)
+                    if inner_field.name == "textarea"
+                    else inner_field.get("value")
+                )
+                return cls._clean_text(v)
+            return cls._clean_text(el.get_text(" ", strip=True))
+
+        # 1. Любой <textarea>
+        for ta in soup.find_all("textarea"):
+            val = _read_el_value(ta)
+            if _is_valid_comment(val):
                 return val
-        for el in soup.find_all(["input", "div", "span"]):
-            if el.name == "input" and (el.get("name") or "").lower() in ("comment", "comment_text"):
-                val = cls._clean_text(el.get("value"))
-                if val:
+
+        # 2. <input> с name/id, похожим на comment / комментар
+        for inp in soup.find_all("input"):
+            key = f"{inp.get('name') or ''} {inp.get('id') or ''}".lower()
+            if "comment" in key or "комментар" in key or "примечан" in key:
+                val = _read_el_value(inp)
+                if _is_valid_comment(val):
                     return val
+
+        # 3. Заголовок "Комментарий" / "Примечание" -> соседний элемент (или сосед родителя)
+        for tag in soup.find_all(["label", "div", "span", "p", "th", "td", "b", "strong", "h4", "h5"]):
+            lbl = cls._clean_text(tag.get_text(" ", strip=True)).lower().rstrip(": ")
+            if lbl not in ("комментарий", "примечание"):
+                continue
+
+            sib = tag.find_next_sibling()
+            if sib:
+                val = _read_el_value(sib)
+                if _is_valid_comment(val):
+                    return val
+
+            if tag.parent is not None:
+                p_sib = tag.parent.find_next_sibling()
+                if p_sib:
+                    val = _read_el_value(p_sib)
+                    if _is_valid_comment(val):
+                        return val
+
         return ""
 
     @classmethod
@@ -291,8 +348,13 @@ class SkyLCParser:
                 event["ground_minutes"] = g_mins
             if legs:
                 event["legs"] = legs
-            if modal_comment and not event.get("comment"):
-                event["comment"] = modal_comment
+            if modal_comment:
+                base_c = (event.get("comment") or "").strip()
+                if not base_c:
+                    event["comment"] = modal_comment
+                elif modal_comment.lower() not in base_c.lower():
+                    event["comment"] = f"{base_c}; {modal_comment}"
+            event["comment_parsed"] = True
 
         try:
             if sem is not None:
@@ -300,8 +362,10 @@ class SkyLCParser:
                     await _do_request()
             else:
                 await _do_request()
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning(
+                "Не удалось загрузить детали рейса id_para=%s: %s", id_para, exc
+            )
         return event
 
     @staticmethod
@@ -432,6 +496,7 @@ class SkyLCParser:
             "flight_minutes": None,
             "ground_minutes": None,
             "legs": [],
+            "comment_parsed": False,
         }
 
     async def fetch_two_months(self, base_date: Optional[date] = None) -> Dict[str, dict]:
