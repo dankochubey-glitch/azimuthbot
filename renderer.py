@@ -30,6 +30,7 @@ INDIGO_SOFT = (99, 102, 241)         # Эстафета внутри коман�
 GREEN = (34, 197, 94)                # Выходные / Отпуск
 PURPLE = (168, 85, 247)              # Наземная подготовка
 AMBER = (245, 158, 11)               # Резерв / Пассажиром (П)
+GREEN_SOFT = (134, 239, 172)           # Мягкий зелёный для примечаний
 RED = (239, 68, 68)                  # Красная звёздочка *
 
 WEEKDAYS_RU = ["ПН", "ВТ", "СР", "ЧТ", "ПТ", "СБ", "ВС"]
@@ -252,6 +253,18 @@ def _passenger_flag(legs: List[dict]) -> Optional[str]:
     return "+ ПАСС. (П)"
 
 
+def format_comment_note(comment: str) -> Tuple[str, bool]:
+    """Возвращает (читаемый текст примечания, флаг еженедельного отдыха 42ч)."""
+    c = (comment or "").strip()
+    if not c:
+        return "", False
+    low = c.lower()
+    is_weekly_rest = "еженедельн" in low and "отдых" in low
+    if is_weekly_rest and "42" not in c:
+        return f"{c} (план: 42ч)", True
+    return c, is_weekly_rest
+
+
 def compute_rest_between_events(all_events: Dict[str, dict]) -> Dict[str, int]:
     """Чистый интервал (в минутах) от plan_end одного рабочего события до plan_start следующего."""
     work_events = []
@@ -466,16 +479,18 @@ def _calc_item_height(item: dict) -> int:
         return 88
     if kind == "arrival_strip":
         return 54
-    if kind == "trip_layover":
-        return 126
     ev = item["event"]
+    note_txt, _ = format_comment_note(ev.get("comment", ""))
+    note_h = 26 if note_txt else 0
+    if kind == "trip_layover":
+        return 126 + note_h
     if kind == "trip_flight":
         route_str = _chain_legs_route(item.get("day_legs") or []) or ev.get("route") or ev.get("title") or ""
     else:
         route_str = ev.get("route") or ev.get("title") or ""
     route_lines = [r.strip() for r in route_str.split("//") if r.strip()]
     extra_h = max(0, len(route_lines) - 1) * 26
-    return 142 + extra_h
+    return 142 + extra_h + note_h
 
 
 def _get_item_palette(item: dict) -> Tuple[Tuple[int, int, int], Tuple[int, int, int]]:
@@ -524,6 +539,7 @@ def _render_single_page(groups: List[dict], title: str, subtitle: str, page_labe
     f_trip_head = load_font(True, 22)
     f_route = load_font(True, 19)
     f_meta = load_font(False, 16)
+    f_note = load_font(False, 15)
     f_strip = load_font(False, 15)
     f_rest_title = load_font(True, 19)
     f_rest_sub = load_font(False, 14)
@@ -637,30 +653,57 @@ def _render_single_page(groups: List[dict], title: str, subtitle: str, page_labe
                 tb = draw.textbbox((content_x, time_y), head_text, font=f_trip_head, anchor="lt")
                 tcy = (tb[1] + tb[3]) // 2
 
+                note_txt, is_weekly_rest = format_comment_note(ev.get("comment", ""))
                 pill_h = 28
+                cursor_x = int(tb[2] + 14)
                 if lay_mins:
                     badge_lbl = f"Эстафета {fmt_minutes(lay_mins)}"
                     bw = int(draw.textlength(badge_lbl, font=f_pill)) + 20
-                    bx_p = int(tb[2] + 14)
-                    draw.rounded_rectangle([bx_p, tcy - pill_h // 2, bx_p + bw, tcy + pill_h // 2], radius=8, fill=PILL_DARK)
-                    draw.text((bx_p + bw // 2, tcy), badge_lbl, font=f_pill, fill=INDIGO, anchor="mm")
+                    if cursor_x + bw <= right_x:
+                        draw.rounded_rectangle([cursor_x, tcy - pill_h // 2, cursor_x + bw, tcy + pill_h // 2], radius=8, fill=PILL_DARK)
+                        draw.text((cursor_x + bw // 2, tcy), badge_lbl, font=f_pill, fill=INDIGO, anchor="mm")
+                        cursor_x += bw + 8
+
+                if is_weekly_rest:
+                    wrest_lbl = "42ч отдых"
+                    ww = int(draw.textlength(wrest_lbl, font=f_pill)) + 18
+                    if cursor_x + ww <= right_x:
+                        draw.rounded_rectangle([cursor_x, tcy - pill_h // 2, cursor_x + ww, tcy + pill_h // 2], radius=8, fill=PILL_DARK)
+                        draw.text((cursor_x + ww // 2, tcy), wrest_lbl, font=f_pill, fill=GREEN, anchor="mm")
 
                 route_label = f"ЭСТАФЕТА / ОТДЫХ  •  {city}" if city else "ЭСТАФЕТА / ОТДЫХ В КОМАНДИРОВКЕ"
                 route_label = _truncate_to_width(draw, route_label, f_route, right_x - content_x)
                 draw.text((content_x, iy + 58), route_label, font=f_route, fill=TEXT_LIGHT, anchor="lt")
+
+                if note_txt:
+                    note_line = _truncate_to_width(draw, f"Прим.: {note_txt}", f_note, right_x - content_x)
+                    draw.text((content_x, iy + 90), note_line, font=f_note, fill=GREEN_SOFT if is_weekly_rest else TEXT_LIGHT, anchor="lt")
 
                 meta_parts = []
                 if lay_span:
                     meta_parts.append(f"Отдых: {lay_span}")
                 else:
                     meta_parts.append(f"Наряд: {st.strftime('%d.%m %H:%M')} — {en.strftime('%d.%m %H:%M')}")
-                if ev.get("comment"):
-                    meta_parts.append(ev["comment"])
                 crew = clean_crew_names(ev.get("pilots", ""), ev.get("tab_no", ""))
-                if crew and not ev.get("comment"):
+                if crew:
                     meta_parts.append(f"Экипаж: {crew}")
-                meta_txt = _truncate_to_width(draw, "  •  ".join(meta_parts), f_meta, right_x - content_x)
+
+                star_txt = "! *"
+                star_w = (int(draw.textlength(star_txt, font=f_pill)) + 16) if ev.get("has_asterisk") else 0
+                star_reserved = (star_w + 14) if star_w else 0
+
+                meta_txt = _truncate_to_width(
+                    draw, "  •  ".join(meta_parts), f_meta, right_x - content_x - star_reserved
+                )
                 draw.text((content_x, iy + ch - 31), meta_txt, font=f_meta, fill=TEXT_MUTED, anchor="lt")
+
+                if ev.get("has_asterisk"):
+                    draw.rounded_rectangle(
+                        [right_x - star_w, iy + ch - 37, right_x, iy + ch - 11],
+                        radius=6,
+                        fill=RED,
+                    )
+                    draw.text((right_x - star_w // 2, iy + ch - 24), star_txt, font=f_pill, fill=TEXT_WHITE, anchor="mm")
 
             else:
                 # Обычное событие ("event"), полётный день командировки ("trip_flight"), или fallback
@@ -737,12 +780,23 @@ def _render_single_page(groups: List[dict], title: str, subtitle: str, page_labe
                         draw.text((cursor_x + tw // 2, tcy), day_tag, font=f_pill, fill=INDIGO, anchor="mm")
                         cursor_x += tw + 8
 
+                note_txt, is_weekly_rest = format_comment_note(ev.get("comment", ""))
+
                 # Бейдж "ПАСС. (П)" если перелёт пассажиром
                 if pass_badge:
                     pw = int(draw.textlength(pass_badge, font=f_pill)) + 18
                     if cursor_x + pw <= right_pill_left:
                         draw.rounded_rectangle([cursor_x, dur_y, cursor_x + pw, dur_y + pill_h], radius=8, fill=AMBER)
                         draw.text((cursor_x + pw // 2, tcy), pass_badge, font=f_pill, fill=BG_COLOR, anchor="mm")
+                        cursor_x += pw + 8
+
+                # Бейдж "42ч отдых" для еженедельного отдыха
+                if is_weekly_rest:
+                    wrest_lbl = "42ч отдых"
+                    ww = int(draw.textlength(wrest_lbl, font=f_pill)) + 18
+                    if cursor_x + ww <= right_pill_left:
+                        draw.rounded_rectangle([cursor_x, dur_y, cursor_x + ww, dur_y + pill_h], radius=8, fill=PILL_DARK)
+                        draw.text((cursor_x + ww // 2, tcy), wrest_lbl, font=f_pill, fill=GREEN, anchor="mm")
 
                 # Маршрут
                 route_lines = [r.strip() for r in raw_route.split("//") if r.strip()]
@@ -752,6 +806,11 @@ def _render_single_page(groups: List[dict], title: str, subtitle: str, page_labe
                     draw.text((content_x, ry), rline_fit, font=f_route, fill=TEXT_WHITE, anchor="lt")
                     ry += 26
 
+                # Отдельная строка примечания (чтобы не вытеснять экипаж и не резаться)
+                if note_txt:
+                    note_line = _truncate_to_width(draw, f"Прим.: {note_txt}", f_note, right_x - content_x)
+                    draw.text((content_x, ry + 6), note_line, font=f_note, fill=GREEN_SOFT if is_weekly_rest else TEXT_LIGHT, anchor="lt")
+
                 # Нижняя строка
                 bottom_parts = []
                 if kind == "trip_flight" and day_legs:
@@ -759,7 +818,7 @@ def _render_single_page(groups: List[dict], title: str, subtitle: str, page_labe
                     if fn_list:
                         bottom_parts.append("/".join(fn_list))
                 elif kind == "trip_fallback" and trip_day > 1:
-                    bottom_parts.append(f"Наряд: {st_full.strftime('%d.%m %H:%M')} — {en_full.strftime('%d.%m %H:%M')}")
+                    bottom_parts.append(f"{st_full.strftime('%d.%m %H:%M')}–{en_full.strftime('%d.%m %H:%M')}")
 
                 if f_mins:
                     bottom_parts.append(f"Полётное: {fmt_minutes(f_mins)}")
@@ -772,25 +831,25 @@ def _render_single_page(groups: List[dict], title: str, subtitle: str, page_labe
                 crew = clean_crew_names(ev.get("pilots", ""), ev.get("tab_no", ""))
                 if crew:
                     bottom_parts.append(f"Экипаж: {crew}")
-                elif ev.get("comment"):
-                    bottom_parts.append(ev["comment"])
 
-                star_reserved = 52 if ev.get("has_asterisk") else 0
+                star_txt = "! *"
+                star_w = (int(draw.textlength(star_txt, font=f_pill)) + 16) if ev.get("has_asterisk") else 0
+                star_reserved = (star_w + 14) if star_w else 0
+
+                sep_str = " • " if (kind == "trip_fallback" and trip_day > 1) else "  •  "
                 meta_line = _truncate_to_width(
-                    draw, "  •  ".join(bottom_parts), f_meta, right_x - content_x - star_reserved
+                    draw, sep_str.join(bottom_parts), f_meta, right_x - content_x - star_reserved
                 )
                 draw.text((content_x, iy + ch - 33), meta_line, font=f_meta, fill=TEXT_WHITE, anchor="lt")
 
                 # Отметка об изменении (*)
                 if ev.get("has_asterisk"):
-                    star_txt = "! *"
-                    sw = int(draw.textlength(star_txt, font=f_pill)) + 16
                     draw.rounded_rectangle(
-                        [right_x - sw, iy + ch - 37, right_x, iy + ch - 11],
+                        [right_x - star_w, iy + ch - 37, right_x, iy + ch - 11],
                         radius=6,
                         fill=RED,
                     )
-                    draw.text((right_x - sw // 2, iy + ch - 24), star_txt, font=f_pill, fill=TEXT_WHITE, anchor="mm")
+                    draw.text((right_x - star_w // 2, iy + ch - 24), star_txt, font=f_pill, fill=TEXT_WHITE, anchor="mm")
 
             iy += ch + sub_gap
 
