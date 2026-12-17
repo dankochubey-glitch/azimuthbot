@@ -115,43 +115,97 @@ class SkyLCParser:
                     pairs.append(f"{points[i]} → {points[i + 1]}")
         return pairs
 
+    @staticmethod
+    def _normalize_leg_route(raw_leg_route: str) -> str:
+        # Сохраняем дефисы внутри названий (ПУЛКОВО-1, КРАСНДАР-2, РОСТОВ-НА-ДОНУ)
+        text = re.sub(r"\s+[-–—/]\s+", " → ", raw_leg_route.strip())
+        text = re.sub(r"\s+", " ", text).strip()
+        return text
+
+    @staticmethod
+    def _parse_modal_dt(raw_str: str) -> Optional[datetime]:
+        clean = re.sub(r"\s+", " ", raw_str).strip()
+        m = re.search(r"(\d{2})[.\-](\d{2})[.\-](\d{4})\s+(\d{2}:\d{2})", clean)
+        if not m:
+            return None
+        day_s, mon_s, yr_s, hm_s = m.groups()
+        try:
+            return datetime.strptime(f"{day_s}-{mon_s}-{yr_s} {hm_s}", "%d-%m-%Y %H:%M")
+        except ValueError:
+            return None
+
+    @staticmethod
+    def _is_passenger_purpose(purpose_raw: str) -> bool:
+        p = re.sub(r"\s+", " ", (purpose_raw or "")).strip().upper()
+        # В OpenSky кириллица: "П" = пассажиром (DH), "Р" (визуально похоже на лат. "P") = рейсовый/регулярный
+        return p == "П" or p.startswith("ПАСС")
+
+    @classmethod
+    def _extract_modal_comment(cls, soup: BeautifulSoup) -> str:
+        # В модальном окне OpenSky под таблицей есть поле "Комментарий"
+        textarea = soup.find("textarea")
+        if textarea:
+            val = cls._clean_text(textarea.get_text(" ", strip=True))
+            if val:
+                return val
+        for el in soup.find_all(["input", "div", "span"]):
+            if el.name == "input" and (el.get("name") or "").lower() in ("comment", "comment_text"):
+                val = cls._clean_text(el.get("value"))
+                if val:
+                    return val
+        return ""
+
     @classmethod
     def _parse_flight_details_html(
         cls,
         details_html: str,
         route_pairs: Optional[List[str]] = None,
         plan_start_utc: str = "",
-    ) -> Tuple[Optional[int], Optional[int], List[dict]]:
-        soup = BeautifulSoup(details_html, "html.parser")
-        raw_rows = []
+    ) -> Tuple[Optional[int], Optional[int], List[dict], str]:
+        """Парсит HTML модального окна 'Дополнительная информация' (/workplan/view-1/ajax-1).
 
-        for tr in soup.find_all("tr", class_="tr-hover"):
+        Точная структура колонок OpenSky:
+          0: №
+          1: Тип ВС (например, RRJ-95)
+          2: № рейса (например, A46039)
+          3: Маршрут (например, МИНВОДЫ - САРАНСК)
+          4: Дата и время вылета (DD-MM-YYYY HH:MM)
+          5: Дата и время прилета (DD-MM-YYYY HH:MM)
+          6: Цель полета ("Р" = регулярный / "П" = пассажиром)
+          7: Полетное задание ("ПЗ не найдено" / номер)
+          8: Кнопка "i"
+        """
+        soup = BeautifulSoup(details_html, "html.parser")
+        modal_comment = cls._extract_modal_comment(soup)
+
+        candidate_rows = soup.find_all("tr", class_="tr-hover")
+        if not candidate_rows:
+            candidate_rows = soup.find_all("tr")
+
+        raw_rows = []
+        for tr in candidate_rows:
             tds = tr.find_all("td", recursive=False)
             if len(tds) < 6:
                 continue
-            dep_str = tds[4].get_text(strip=True)
-            arr_str = tds[5].get_text(strip=True)
-            try:
-                dep_dt = datetime.strptime(dep_str[:16], "%d-%m-%Y %H:%M")
-                arr_dt = datetime.strptime(arr_str[:16], "%d-%m-%Y %H:%M")
-            except ValueError:
+            dep_dt = cls._parse_modal_dt(tds[4].get_text(" ", strip=True))
+            arr_dt = cls._parse_modal_dt(tds[5].get_text(" ", strip=True))
+            if not dep_dt or not arr_dt:
                 continue
 
-            other_cells = []
-            for idx, td in enumerate(tds):
-                if idx in (4, 5):
-                    continue
-                txt = cls._clean_text(td.get_text(" ", strip=True))
-                if txt and txt not in ("-", "—"):
-                    other_cells.append(txt)
+            ac_type = cls._clean_text(tds[1].get_text(" ", strip=True)) if len(tds) > 1 else ""
+            flight_no = cls._clean_text(tds[2].get_text(" ", strip=True)) if len(tds) > 2 else ""
+            route_cell = cls._clean_text(tds[3].get_text(" ", strip=True)) if len(tds) > 3 else ""
+            purpose = cls._clean_text(tds[6].get_text(" ", strip=True)) if len(tds) > 6 else ""
+            pz_text = cls._clean_text(tds[7].get_text(" ", strip=True)) if len(tds) > 7 else ""
 
-            raw_rows.append((dep_dt, arr_dt, other_cells))
+            raw_rows.append((dep_dt, arr_dt, ac_type, flight_no, route_cell, purpose, pz_text))
 
         if not raw_rows:
-            return None, None, []
+            return None, None, [], modal_comment
 
         raw_rows.sort(key=lambda x: x[0])
 
+        # Автоматическая поправка часового пояса, если сервер вернул не UTC
         tz_offset = timedelta(0)
         if plan_start_utc and len(plan_start_utc) >= 16:
             try:
@@ -167,7 +221,7 @@ class SkyLCParser:
         legs_out: List[dict] = []
         use_route_pairs = bool(route_pairs) and len(route_pairs) == len(raw_rows)
 
-        for i, (dep_raw, arr_raw, other_cells) in enumerate(raw_rows):
+        for i, (dep_raw, arr_raw, ac_type, flight_no, route_cell, purpose, pz_text) in enumerate(raw_rows):
             dep_utc = dep_raw - tz_offset
             arr_utc = arr_raw - tz_offset
             dur = max(0, int((arr_utc - dep_utc).total_seconds() // 60))
@@ -180,34 +234,31 @@ class SkyLCParser:
                 ground_mins += stop
                 ground_before = stop
 
-            flight_no = ""
-            airports = []
-            for cell in other_cells:
-                if not flight_no and re.match(r"^(?:[A-ZА-Я0-9]{2}\s*)?\d{2,5}[A-ZА-Я]?$", cell, re.I):
-                    flight_no = cell
-                elif len(cell) >= 3 and not cell.isdigit():
-                    airports.append(cell)
-
-            if use_route_pairs:
+            if route_cell:
+                leg_route = cls._normalize_leg_route(route_cell)
+            elif use_route_pairs:
                 leg_route = route_pairs[i]
-            elif len(airports) >= 2:
-                leg_route = f"{airports[0]} → {airports[1]}"
-            elif airports:
-                leg_route = " • ".join(airports[:2])
             else:
                 leg_route = f"Участок {i + 1}"
 
+            purpose_clean = purpose.upper()
+            is_pass = cls._is_passenger_purpose(purpose_clean)
+
             legs_out.append({
                 "num": i + 1,
+                "ac_type": ac_type,
                 "flight_no": flight_no,
                 "route": leg_route,
                 "dep": dep_utc.strftime("%Y-%m-%d %H:%M"),
                 "arr": arr_utc.strftime("%Y-%m-%d %H:%M"),
                 "duration_mins": dur,
                 "ground_before_mins": ground_before,
+                "purpose": purpose_clean,
+                "is_passenger": is_pass,
+                "pz": pz_text,
             })
 
-        return flight_mins, ground_mins, legs_out
+        return flight_mins, ground_mins, legs_out, modal_comment
 
     async def enrich_single_event(self, event: dict, sem: Optional[asyncio.Semaphore] = None) -> dict:
         if event.get("plan_type") != 1:
@@ -229,7 +280,7 @@ class SkyLCParser:
         async def _do_request():
             resp = await self.client.post(DETAILS_URL, data=payload)
             resp.raise_for_status()
-            f_mins, g_mins, legs = self._parse_flight_details_html(
+            f_mins, g_mins, legs, modal_comment = self._parse_flight_details_html(
                 resp.text,
                 route_pairs=route_pairs,
                 plan_start_utc=event.get("plan_start") or "",
@@ -240,6 +291,8 @@ class SkyLCParser:
                 event["ground_minutes"] = g_mins
             if legs:
                 event["legs"] = legs
+            if modal_comment and not event.get("comment"):
+                event["comment"] = modal_comment
 
         try:
             if sem is not None:
