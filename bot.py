@@ -5,7 +5,10 @@ import json
 import logging
 import math
 import os
+import re
 import sqlite3
+import time
+from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 from typing import Dict, List, Optional, Tuple
 
@@ -48,10 +51,21 @@ DEFAULT_USER_ID = int(os.getenv("ALLOWED_USER_ID", "0"))
 DEFAULT_LOGIN = os.getenv("SKYLC_LOGIN", "")
 DEFAULT_PASSWORD = os.getenv("SKYLC_PASSWORD", "")
 CHECK_INTERVAL = int(os.getenv("CHECK_INTERVAL_MINUTES", "30"))
+CHECK_TIMEOUT_SEC = 90
+BORT_NOTIFY_HOURS = 12
 DB_PATH = os.path.join(os.getenv("DATA_DIR", "."), "schedule.db")
 
 BUTTONS_PER_PAGE = 8
 MAX_HISTORY_PER_USER = 30
+
+# Тексты кнопок нижней панели
+BTN_WEEK = "Ближайшие 7 дней"
+BTN_CHECK = "Проверить сейчас"
+BTN_CURR_MONTH = "Текущий месяц"
+BTN_NEXT_MONTH = "Следующий месяц"
+BTN_HISTORY = "История правок"
+BTN_EXPORT = "Экспорт (.ics)"
+BTN_ACCOUNT = "Аккаунт SkyLC"
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger(__name__)
@@ -82,15 +96,52 @@ def get_user_lock(tg_user_id: int) -> asyncio.Lock:
     return lock
 
 
+@contextmanager
+def db_conn():
+    conn = sqlite3.connect(DB_PATH, timeout=10.0)
+    try:
+        with conn:
+            yield conn
+    finally:
+        conn.close()
+
+
 def esc(val: object) -> str:
     return html.escape(str(val or ""), quote=False)
+
+
+def fmt_route_title(route_str: str) -> str:
+    """Безопасно переводит маршрут из КАПСА в обычный регистр без словарей ИАТА."""
+    raw = re.sub(r"\s+", " ", (route_str or "")).strip()
+    if not raw:
+        return ""
+    return raw.title()
+
+
+def fmt_button_route(ev: dict) -> str:
+    """Компактный маршрут для inline-кнопки: A → B → A схлопывается в A ↔ B."""
+    raw_route = (ev.get("route") or "").strip()
+    if not raw_route:
+        return (ev.get("title") or "").strip()
+
+    chains = [c.strip() for c in raw_route.split("//") if c.strip()]
+    if len(chains) == 1:
+        points = [p.strip() for p in re.split(r"\s*→\s*", chains[0]) if p.strip()]
+        if len(points) == 3 and points[0].lower() == points[2].lower():
+            return f"{fmt_route_title(points[0])} ↔ {fmt_route_title(points[1])}"
+        return "→".join(fmt_route_title(p) for p in points)
+
+    return "/".join(
+        "→".join(fmt_route_title(p.strip()) for p in re.split(r"\s*→\s*", c) if p.strip())
+        for c in chains
+    )
 
 
 def _format_ac_label(ev: dict) -> str:
     pt = (ev.get("plane_type") or "").strip()
     bort = format_bort(ev.get("bort"))
     if pt and ev.get("plan_type") == 1:
-        return f"{pt} • {bort}"
+        return f"{pt} · {bort}"
     if pt:
         return pt
     return bort if bort != "—" else ("—" if ev.get("plan_type") == 1 else "")
@@ -111,7 +162,8 @@ class AuthStates(StatesGroup):
 
 def init_db():
     os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
-    with sqlite3.connect(DB_PATH) as conn:
+    with db_conn() as conn:
+        conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("""
             CREATE TABLE IF NOT EXISTS users (
                 tg_user_id INTEGER PRIMARY KEY,
@@ -177,7 +229,7 @@ def init_db():
 
 
 def get_user(tg_user_id: int) -> Optional[dict]:
-    with sqlite3.connect(DB_PATH) as conn:
+    with db_conn() as conn:
         row = conn.execute(
             "SELECT tg_user_id, login, password, initialized FROM users WHERE tg_user_id = ?",
             (tg_user_id,),
@@ -188,7 +240,7 @@ def get_user(tg_user_id: int) -> Optional[dict]:
 
 
 def get_all_users() -> List[dict]:
-    with sqlite3.connect(DB_PATH) as conn:
+    with db_conn() as conn:
         rows = conn.execute("SELECT tg_user_id, login, password, initialized FROM users").fetchall()
         return [
             {"tg_user_id": r[0], "login": r[1], "password": r[2], "initialized": bool(r[3])}
@@ -197,7 +249,7 @@ def get_all_users() -> List[dict]:
 
 
 def upsert_user(tg_user_id: int, login: str, password: str, initialized: bool = False):
-    with sqlite3.connect(DB_PATH) as conn:
+    with db_conn() as conn:
         conn.execute("""
             INSERT INTO users (tg_user_id, login, password, initialized, created_at)
             VALUES (?, ?, ?, ?, ?)
@@ -209,7 +261,7 @@ def upsert_user(tg_user_id: int, login: str, password: str, initialized: bool = 
 
 
 def delete_user(tg_user_id: int):
-    with sqlite3.connect(DB_PATH) as conn:
+    with db_conn() as conn:
         conn.execute("DELETE FROM change_history WHERE tg_user_id = ?", (tg_user_id,))
         conn.execute("DELETE FROM recent_removals WHERE tg_user_id = ?", (tg_user_id,))
         conn.execute("DELETE FROM user_events WHERE tg_user_id = ?", (tg_user_id,))
@@ -217,7 +269,7 @@ def delete_user(tg_user_id: int):
 
 
 def load_user_snapshot(tg_user_id: int) -> Tuple[bool, Dict[str, dict]]:
-    with sqlite3.connect(DB_PATH) as conn:
+    with db_conn() as conn:
         u_row = conn.execute(
             "SELECT initialized FROM users WHERE tg_user_id = ?", (tg_user_id,)
         ).fetchone()
@@ -229,7 +281,7 @@ def load_user_snapshot(tg_user_id: int) -> Tuple[bool, Dict[str, dict]]:
 
 
 def save_user_snapshot(tg_user_id: int, events: Dict[str, dict]):
-    with sqlite3.connect(DB_PATH) as conn:
+    with db_conn() as conn:
         conn.execute("DELETE FROM user_events WHERE tg_user_id = ?", (tg_user_id,))
         conn.executemany(
             "INSERT INTO user_events (tg_user_id, uid, data_json) VALUES (?, ?, ?)",
@@ -239,7 +291,7 @@ def save_user_snapshot(tg_user_id: int, events: Dict[str, dict]):
 
 
 def save_single_user_event(tg_user_id: int, event: dict):
-    with sqlite3.connect(DB_PATH) as conn:
+    with db_conn() as conn:
         conn.execute(
             "INSERT OR REPLACE INTO user_events (tg_user_id, uid, data_json) VALUES (?, ?, ?)",
             (tg_user_id, event["uid"], json.dumps(event, ensure_ascii=False)),
@@ -250,7 +302,7 @@ def append_change_history(tg_user_id: int, blocks: List[str]):
     if not blocks:
         return
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M")
-    with sqlite3.connect(DB_PATH) as conn:
+    with db_conn() as conn:
         conn.executemany(
             "INSERT INTO change_history (tg_user_id, created_at, summary_html) VALUES (?, ?, ?)",
             [(tg_user_id, now_iso, b) for b in blocks],
@@ -268,7 +320,7 @@ def append_change_history(tg_user_id: int, blocks: List[str]):
 
 
 def load_change_history(tg_user_id: int, limit: int = 15) -> List[Tuple[str, str]]:
-    with sqlite3.connect(DB_PATH) as conn:
+    with db_conn() as conn:
         rows = conn.execute(
             "SELECT created_at, summary_html FROM change_history WHERE tg_user_id = ? ORDER BY id DESC LIMIT ?",
             (tg_user_id, limit),
@@ -278,7 +330,7 @@ def load_change_history(tg_user_id: int, limit: int = 15) -> List[Tuple[str, str
 
 def load_recent_removals(tg_user_id: int) -> Dict[str, dict]:
     cutoff = (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat()
-    with sqlite3.connect(DB_PATH) as conn:
+    with db_conn() as conn:
         conn.execute(
             "DELETE FROM recent_removals WHERE tg_user_id = ? AND removed_at < ?",
             (tg_user_id, cutoff),
@@ -292,7 +344,7 @@ def load_recent_removals(tg_user_id: int) -> Dict[str, dict]:
 
 def save_recent_removals(tg_user_id: int, removals_map: Dict[str, dict], newly_removed: List[dict]):
     now_iso = datetime.now(timezone.utc).isoformat()
-    with sqlite3.connect(DB_PATH) as conn:
+    with db_conn() as conn:
         conn.execute("DELETE FROM recent_removals WHERE tg_user_id = ?", (tg_user_id,))
         rows_to_insert = [
             (tg_user_id, uid, now_iso, json.dumps(ev, ensure_ascii=False))
@@ -372,6 +424,23 @@ def fmt_time_range(ev: dict) -> str:
     if st.date() == en.date():
         return f"{st.strftime('%H:%M')} — {en.strftime('%H:%M')} ({dur})"
     return f"{st.strftime('%H:%M')} — {en.strftime('%d.%m %H:%M')} ({dur})"
+
+
+def fmt_time_range_compact(ev: dict) -> str:
+    if not ev.get("plan_start"):
+        return ""
+    if is_zvh_event(ev):
+        return "24ч (весь день)"
+    st = parse_dt(ev["plan_start"])
+    en = parse_dt(ev["plan_end"]) if ev.get("plan_end") else st
+    dur = fmt_minutes(max(0, int((en - st).total_seconds() // 60)))
+
+    if ev.get("plan_type") in (4, 14):
+        return f"по {en.strftime('%d.%m.%Y')}"
+
+    if st.date() == en.date():
+        return f"{st.strftime('%H:%M')}–{en.strftime('%H:%M')} ({dur})"
+    return f"{st.strftime('%H:%M')}–{en.strftime('%d.%m %H:%M')} ({dur})"
 
 
 def _fmt_leg_span(dep_str: str, arr_str: str) -> str:
@@ -460,7 +529,9 @@ def _events_match_for_replacement(old_ev: dict, new_ev: dict) -> Optional[float]
 def compute_diff(
     tg_user_id: int, old_map: Dict[str, dict], new_map: Dict[str, dict]
 ) -> Tuple[List[str], List[date], bool]:
-    today_start = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0, tzinfo=None)
+    now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
+    today_start = now_utc.replace(hour=0, minute=0, second=0, microsecond=0)
+    bort_window = timedelta(hours=BORT_NOTIFY_HOURS)
     records: List[Tuple[datetime, str]] = []
     affected_dates: List[date] = []
     has_non_bort_changes = False
@@ -581,10 +652,12 @@ def compute_diff(
         diffs = []
         event_non_bort = False
         bort_changed = False
+        raw_bort_changed = False
         star_changed = False
 
         old_st = parse_dt(old_ev["plan_start"])
         new_st = parse_dt(new_ev["plan_start"])
+        within_bort_window = timedelta(0) <= (new_st - now_utc) <= bort_window
         both_zvh = is_zvh_event(old_ev) and is_zvh_event(new_ev)
 
         if both_zvh:
@@ -649,10 +722,12 @@ def compute_diff(
         old_bort = format_bort(old_ev.get("bort"))
         new_bort = format_bort(new_ev.get("bort"))
         if old_bort != new_bort:
-            bort_changed = True
-            diffs.append(
-                f"   🛩 Борт: <s>{esc(old_bort)}</s> → <b>{esc(new_bort)}</b>"
-            )
+            raw_bort_changed = True
+            if within_bort_window:
+                bort_changed = True
+                diffs.append(
+                    f"   🛩 Борт: <s>{esc(old_bort)}</s> → <b>{esc(new_bort)}</b>"
+                )
 
         if (old_ev.get("comment") or "") != (new_ev.get("comment") or ""):
             event_non_bort = True
@@ -662,23 +737,36 @@ def compute_diff(
 
         if not old_ev.get("has_asterisk") and new_ev.get("has_asterisk"):
             star_changed = True
-            diffs.append("   ❗️ Появилась отметка об изменении (<code>*</code>)")
 
         # Если вместе со сменой борта появилась только звёздочка — картинку не пересылаем.
+        # Если смена борта отфильтрована окном 12ч и других правок нет — звёздочку тоже не шлём.
         # Если звёздочка появилась одна (без замены борта) — считаем полноценным изменением.
-        if star_changed and not bort_changed:
+        if star_changed and not raw_bort_changed:
             event_non_bort = True
+
+        if star_changed and (event_non_bort or bort_changed):
+            diffs.append("   ❗️ Появилась отметка об изменении (<code>*</code>)")
 
         if diffs:
             if event_non_bort:
                 has_non_bort_changes = True
                 affected_dates.append(new_st.date())
             event_bort_only = bort_changed and not event_non_bort
-            header_word = "Борт" if event_bort_only else "Изменено"
-            block = (
-                f"✏️ <b>{header_word} | {fmt_date_short(new_st)}</b>\n"
-                f"   📍 <b>{_event_label(new_ev)}</b>\n" + "\n".join(diffs)
-            )
+            if event_bort_only:
+                route_label = fmt_route_title(new_ev.get("route") or "") or (new_ev.get("title") or "").strip()
+                lines = [
+                    f"Обновлён борт: {fmt_date_short(new_st)}",
+                    esc(route_label),
+                    f"{esc(old_bort)} → {esc(new_bort)}",
+                ]
+                if star_changed:
+                    lines.append("Отметка: *")
+                block = "\n".join(lines)
+            else:
+                block = (
+                    f"✏️ <b>Изменено | {fmt_date_short(new_st)}</b>\n"
+                    f"   📍 <b>{_event_label(new_ev)}</b>\n" + "\n".join(diffs)
+                )
             records.append((new_st, block))
 
     records.sort(key=lambda x: x[0])
@@ -859,10 +947,10 @@ def build_ics_bytes(events: Dict[str, dict]) -> bytes:
 def main_keyboard() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
         keyboard=[
-            [KeyboardButton(text="📅 Ближайшие 7 дней"), KeyboardButton(text="🔄 Проверить сейчас")],
-            [KeyboardButton(text="🗓 Текущий месяц"), KeyboardButton(text="⏭ Следующий месяц")],
-            [KeyboardButton(text="📜 История правок"), KeyboardButton(text="📆 Экспорт (.ics)")],
-            [KeyboardButton(text="👤 Аккаунт SkyLC")],
+            [KeyboardButton(text=BTN_WEEK), KeyboardButton(text=BTN_CHECK)],
+            [KeyboardButton(text=BTN_CURR_MONTH), KeyboardButton(text=BTN_NEXT_MONTH)],
+            [KeyboardButton(text=BTN_HISTORY), KeyboardButton(text=BTN_EXPORT)],
+            [KeyboardButton(text=BTN_ACCOUNT)],
         ],
         resize_keyboard=True,
     )
@@ -895,17 +983,16 @@ def build_flights_inline_keyboard(
         st = parse_dt(ev["plan_start"])
         legs = ev.get("legs") or []
         all_pass = bool(legs) and all(l.get("is_passenger") for l in legs)
+        tag = ""
         if is_multiday_trip(ev):
-            icon = "🧳"
+            tag = "[К] "
         elif all_pass:
-            icon = "🚶"
-        else:
-            icon = "✈️"
+            tag = "[П] "
 
-        route_short = (ev.get("route") or ev.get("title") or "").replace(" // ", " / ")
-        if len(route_short) > 22:
-            route_short = route_short[:21] + "…"
-        label = f"{icon} {st.day:02d} {MONTHS_RU[st.month]} • {route_short}"
+        route_short = fmt_button_route(ev)
+        label = f"{st.day:02d} {MONTHS_RU[st.month]} {tag}{route_short}"
+        if len(label) > 48:
+            label = label[:47] + "…"
         buttons.append(InlineKeyboardButton(text=label, callback_data=f"leg:{ev['uid']}"))
 
     per_row = 2 if len(buttons) > 4 else 1
@@ -916,10 +1003,10 @@ def build_flights_inline_keyboard(
         e_str = end_date.strftime("%Y%m%d")
         nav_row = []
         if page > 0:
-            nav_row.append(InlineKeyboardButton(text="◀ Назад", callback_data=f"lp:{s_str}:{e_str}:{page - 1}"))
+            nav_row.append(InlineKeyboardButton(text="Назад", callback_data=f"lp:{s_str}:{e_str}:{page - 1}"))
         nav_row.append(InlineKeyboardButton(text=f"{page + 1}/{total_pages}", callback_data="noop"))
         if page < total_pages - 1:
-            nav_row.append(InlineKeyboardButton(text="Вперёд ▶", callback_data=f"lp:{s_str}:{e_str}:{page + 1}"))
+            nav_row.append(InlineKeyboardButton(text="Вперёд", callback_data=f"lp:{s_str}:{e_str}:{page + 1}"))
         rows.append(nav_row)
 
     return InlineKeyboardMarkup(inline_keyboard=rows)
@@ -930,57 +1017,61 @@ def format_legs_message(ev: dict) -> str:
     en = parse_dt(ev["plan_end"] or ev["plan_start"])
     total_dur = max(0, int((en - st).total_seconds() // 60))
 
-    header_icon = "🧳 <b>Детали командировки</b>" if is_multiday_trip(ev) else "✈️ <b>Детали рейса</b>"
-    route_full = esc(ev.get("route") or ev.get("title") or "")
+    header_prefix = "Командировка · " if is_multiday_trip(ev) else ""
+    route_full = fmt_route_title(ev.get("route") or "") or (ev.get("title") or "").strip()
     lines = [
-        f"{header_icon} | <b>{fmt_date_short(st)}</b>",
-        f"📍 <b>{route_full}</b>",
-        f"🕒 Наряд (UTC): <code>{fmt_time_range(ev)}</code>",
+        f"{header_prefix}{fmt_date_short(st)} · UTC",
+        esc(route_full),
+        f"Наряд: {fmt_time_range_compact(ev)}",
         "",
     ]
 
     legs = sorted(ev.get("legs") or [], key=lambda l: l.get("dep", ""))
     if not legs:
-        lines.append("<i>Подробная разбивка по легам недоступна для этого события.</i>")
+        lines.append("Подробная разбивка по легам недоступна для этого события.")
     else:
-        for leg in legs:
+        for idx, leg in enumerate(legs):
             g_before = leg.get("ground_before_mins", 0)
             if g_before > 0:
                 stop_label = "Эстафета / отдых" if g_before >= 360 else "Стоянка"
-                lines.append(f"⏳ <i>{stop_label}: {fmt_minutes(g_before)}</i>")
+                lines.append(f"{stop_label}: {fmt_minutes(g_before)}")
+            if idx > 0:
+                lines.append("")
 
             l_dep = parse_dt(leg["dep"])
             l_arr = parse_dt(leg["arr"])
             if l_dep.date() == l_arr.date():
-                t_str = f"{l_dep.strftime('%H:%M')} — {l_arr.strftime('%H:%M')}"
+                t_str = f"{l_dep.strftime('%H:%M')}–{l_arr.strftime('%H:%M')}"
             else:
-                t_str = f"{l_dep.strftime('%d.%m %H:%M')} — {l_arr.strftime('%d.%m %H:%M')}"
+                t_str = f"{l_dep.strftime('%d.%m %H:%M')}–{l_arr.strftime('%d.%m %H:%M')}"
 
-            f_no = f" ({esc(leg['flight_no'])})" if leg.get("flight_no") else ""
-            pass_tag = "  🚶 <b>Пассажиром (П)</b>" if leg.get("is_passenger") else ""
+            f_no = esc(leg["flight_no"]) if leg.get("flight_no") else f"Лег {leg['num']}"
+            leg_route = esc(fmt_route_title(leg.get("route") or ""))
+            pass_tag = " · Пасс. (П)" if leg.get("is_passenger") else ""
             dur_str = fmt_minutes(leg.get("duration_mins", 0))
-            lines.append(
-                f"<b>Лег {leg['num']}{f_no}:</b> {esc(leg['route'])}{pass_tag}\n"
-                f"   🛫 <code>{t_str}</code> UTC (<b>{dur_str}</b>)"
-            )
+            lines.append(f"{f_no} · {leg_route}{pass_tag}")
+            lines.append(f"{t_str} ({dur_str})")
 
     lines.append("")
     summary_parts = []
-    if ev.get("flight_minutes"):
-        summary_parts.append(f"Полётное: <b>{fmt_minutes(ev['flight_minutes'])}</b>")
-    if ev.get("ground_minutes"):
-        summary_parts.append(f"Стоянки: <b>{fmt_minutes(ev['ground_minutes'])}</b>")
-    summary_parts.append(f"Всего: <b>{fmt_minutes(total_dur)}</b>")
-    lines.append("📊 " + " • ".join(summary_parts))
+    f_mins = ev.get("flight_minutes") or 0
+    g_mins = ev.get("ground_minutes") or 0
+    if f_mins:
+        summary_parts.append(f"Полётное: {fmt_minutes(f_mins)}")
+    if g_mins:
+        summary_parts.append(f"Стоянки: {fmt_minutes(g_mins)}")
+    if (not f_mins and not g_mins) or (f_mins + g_mins != total_dur):
+        summary_parts.append(f"Всего: {fmt_minutes(total_dur)}")
+    lines.append(" · ".join(summary_parts))
 
     crew = clean_crew_names(ev.get("pilots", ""), ev.get("tab_no", ""))
     if crew:
-        lines.append(f"👥 Экипаж: {esc(crew)}")
+        lines.append(f"Экипаж: {esc(crew)}")
     ac = _format_ac_label(ev)
     if ac:
-        lines.append(f"🛩 ВС: {esc(ac)}")
+        lines.append(f"ВС: {esc(ac)}")
     if ev.get("comment"):
-        lines.append(f"💬 Примечание: {esc(ev['comment'])}")
+        lines.append(f"Примечание: {esc(ev['comment'])}")
 
     return "\n".join(lines)
 
@@ -1000,7 +1091,7 @@ async def send_images(
 
     if len(images) == 1:
         photo = BufferedInputFile(images[0], filename=f"{prefix}.png")
-        caption = "👇 Нажмите на рейс, чтобы открыть леги:" if inline_kb else None
+        caption = "Открыть леги:" if inline_kb else None
         await bot.send_photo(
             chat_id,
             photo=photo,
@@ -1016,7 +1107,7 @@ async def send_images(
         if inline_kb:
             await bot.send_message(
                 chat_id,
-                "👇 Нажмите на рейс или командировку, чтобы открыть леги:",
+                "Открыть леги:",
                 reply_markup=inline_kb,
             )
 
@@ -1024,7 +1115,7 @@ async def send_images(
 async def send_long_html(bot: Bot, chat_id: int, header: str, blocks: List[str]):
     current = header
     for block in blocks:
-        candidate = f"{current}\n\n{block}"
+        candidate = f"{current}\n\n{block}" if current else block
         if len(candidate) > 3800:
             await bot.send_message(chat_id, current, reply_markup=main_keyboard())
             current = block
@@ -1047,9 +1138,11 @@ async def check_single_user(bot: Bot, user: dict, manual: bool = False):
         return
 
     async with lock:
+        t0 = time.monotonic()
+        logger.info("check_single_user start user=%s manual=%s", tg_id, manual)
         parser = SkyLCParser(user["login"], user["password"])
         try:
-            new_events = await parser.fetch_two_months()
+            new_events = await asyncio.wait_for(parser.fetch_two_months(), timeout=CHECK_TIMEOUT_SEC)
             initialized, old_events = load_user_snapshot(tg_id)
 
             if not initialized:
@@ -1082,11 +1175,7 @@ async def check_single_user(bot: Bot, user: dict, manual: bool = False):
 
             if changes:
                 append_change_history(tg_id, changes)
-                header_txt = (
-                    "🔄 <b>Обнаружены изменения в плане:</b>"
-                    if has_non_bort_changes
-                    else "🛩 <b>Обновлён борт в плане:</b>"
-                )
+                header_txt = "🔄 <b>Обнаружены изменения в плане:</b>" if has_non_bort_changes else ""
                 await send_long_html(bot, tg_id, header_txt, changes)
 
                 if has_non_bort_changes:
@@ -1098,8 +1187,9 @@ async def check_single_user(bot: Bot, user: dict, manual: bool = False):
                         pic_start = today
                     pic_end = pic_start + timedelta(days=6)
 
-                    imgs = render_schedule_images(
-                        new_events, pic_start, pic_end, "АКТУАЛЬНЫЙ ПЛАН НА 7 ДНЕЙ"
+                    imgs = await asyncio.to_thread(
+                        render_schedule_images,
+                        new_events, pic_start, pic_end, "АКТУАЛЬНЫЙ ПЛАН НА 7 ДНЕЙ",
                     )
                     period_flights = get_period_clickable_events(new_events, pic_start, pic_end)
                     await send_images(bot, tg_id, imgs, "week_updated", period_flights, pic_start, pic_end)
@@ -1111,11 +1201,27 @@ async def check_single_user(bot: Bot, user: dict, manual: bool = False):
                     reply_markup=main_keyboard(),
                 )
 
+            logger.info(
+                "check_single_user done user=%s manual=%s changes=%d elapsed=%.2fs",
+                tg_id, manual, len(changes), time.monotonic() - t0,
+            )
+
+        except asyncio.TimeoutError:
+            logger.warning(
+                "Timeout checking schedule for user %s after %.2fs",
+                tg_id, time.monotonic() - t0,
+            )
+            if manual:
+                await bot.send_message(
+                    tg_id,
+                    "SkyLC не ответил вовремя (таймаут). Попробуйте позже.",
+                    reply_markup=main_keyboard(),
+                )
         except SkyLCAuthError:
             await bot.send_message(
                 tg_id,
                 f"⚠️ Не удалось войти в SkyLC под логином <code>{esc(user['login'])}</code> "
-                f"(возможно, сменился пароль). Нажмите <b>«👤 Аккаунт SkyLC»</b>, чтобы обновить данные.",
+                f"(возможно, сменился пароль). Нажмите «{BTN_ACCOUNT}», чтобы обновить данные.",
                 reply_markup=main_keyboard(),
             )
         except Exception as e:
@@ -1172,7 +1278,7 @@ async def main():
                 reply_markup=main_keyboard(),
             )
 
-    @dp.message(F.text == "👤 Аккаунт SkyLC")
+    @dp.message(F.text.in_({BTN_ACCOUNT, f"👤 {BTN_ACCOUNT}"}))
     async def btn_account(message: Message, state: FSMContext):
         await state.clear()
         user = get_user(message.from_user.id)
@@ -1207,7 +1313,7 @@ async def main():
         await callback.answer("Аккаунт удалён")
         await callback.message.answer(
             "🗑 Ваш логин, пароль и история расписания удалены из бота.\n"
-            "Чтобы подключиться снова, нажмите <b>«👤 Аккаунт SkyLC»</b>.",
+            f"Чтобы подключиться снова, нажмите «{BTN_ACCOUNT}».",
             reply_markup=main_keyboard(),
         )
 
@@ -1251,6 +1357,7 @@ async def main():
 
     @dp.callback_query(F.data.startswith("leg:"))
     async def cb_leg_details(callback: CallbackQuery):
+        t0 = time.monotonic()
         uid = callback.data.split(":", 1)[1]
         user = get_user(callback.from_user.id)
         if not user:
@@ -1269,20 +1376,21 @@ async def main():
             await callback.answer("Загружаю детали из SkyLC...")
             parser = SkyLCParser(user["login"], user["password"])
             try:
-                await parser.login()
-                ev = await parser.enrich_single_event(ev)
+                await asyncio.wait_for(parser.login(), timeout=20)
+                ev = await asyncio.wait_for(parser.enrich_single_event(ev), timeout=20)
                 save_single_user_event(user["tg_user_id"], ev)
             except Exception:
-                pass
+                logger.warning("Failed to refresh leg details uid=%s user=%s", uid, user["tg_user_id"])
             finally:
                 await parser.close()
         else:
             await callback.answer()
 
         close_kb = InlineKeyboardMarkup(
-            inline_keyboard=[[InlineKeyboardButton(text="✖️ Закрыть", callback_data="del_msg")]]
+            inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="del_msg")]]
         )
         await callback.message.answer(format_legs_message(ev), reply_markup=close_kb)
+        logger.info("cb_leg_details uid=%s user=%s elapsed=%.2fs", uid, user["tg_user_id"], time.monotonic() - t0)
 
     @dp.message(AuthStates.waiting_login)
     async def process_login(message: Message, state: FSMContext):
@@ -1312,8 +1420,8 @@ async def main():
         status_msg = await message.answer("⏳ Проверяю вход в SkyLC и загружаю расписание...")
         parser = SkyLCParser(login_text, password_text)
         try:
-            await parser.login()
-            events = await parser.fetch_two_months()
+            await asyncio.wait_for(parser.login(), timeout=25)
+            events = await asyncio.wait_for(parser.fetch_two_months(), timeout=CHECK_TIMEOUT_SEC)
             upsert_user(message.from_user.id, login_text, password_text, initialized=True)
             save_user_snapshot(message.from_user.id, events)
 
@@ -1323,13 +1431,15 @@ async def main():
             )
             today = datetime.now(timezone.utc).date()
             end_date = today + timedelta(days=6)
-            imgs = render_schedule_images(events, today, end_date, "РАСПИСАНИЕ НА НЕДЕЛЮ")
+            imgs = await asyncio.to_thread(render_schedule_images, events, today, end_date, "РАСПИСАНИЕ НА НЕДЕЛЮ")
             period_flights = get_period_clickable_events(events, today, end_date)
             await send_images(bot, message.chat.id, imgs, "week_init", period_flights, today, end_date)
+        except asyncio.TimeoutError:
+            await status_msg.edit_text("SkyLC не ответил вовремя (таймаут). Попробуйте снова позже.")
         except SkyLCAuthError:
             await status_msg.edit_text(
-                "❌ Не удалось войти: неверный логин или пароль от SkyLC.\n"
-                "Нажмите <b>«👤 Аккаунт SkyLC»</b>, чтобы попробовать снова."
+                f"❌ Не удалось войти: неверный логин или пароль от SkyLC.\n"
+                f"Нажмите «{BTN_ACCOUNT}», чтобы попробовать снова."
             )
         except Exception as e:
             logger.exception("Registration error")
@@ -1337,15 +1447,15 @@ async def main():
         finally:
             await parser.close()
 
-    @dp.message(F.text == "🔄 Проверить сейчас")
+    @dp.message(F.text.in_({BTN_CHECK, f"🔄 {BTN_CHECK}"}))
     async def btn_check(message: Message, state: FSMContext):
         user = await ensure_registered(message, state)
         if not user:
             return
-        await message.answer("⏳ Проверяю план в SkyLC...")
+        await message.answer("⏳ Проверяю план в SkyLC...", reply_markup=main_keyboard())
         await check_single_user(bot, user, manual=True)
 
-    @dp.message(F.text == "📜 История правок")
+    @dp.message(F.text.in_({BTN_HISTORY, f"📜 {BTN_HISTORY}"}))
     async def btn_history(message: Message, state: FSMContext):
         user = await ensure_registered(message, state)
         if not user:
@@ -1360,7 +1470,7 @@ async def main():
         blocks = [f"<i>[{ts} UTC]</i>\n{summary}" for ts, summary in rows]
         await send_long_html(bot, message.chat.id, "📜 <b>Последние изменения в расписании:</b>", blocks)
 
-    @dp.message(F.text == "📆 Экспорт (.ics)")
+    @dp.message(F.text.in_({BTN_EXPORT, f"📆 {BTN_EXPORT}"}))
     async def btn_export_ics(message: Message, state: FSMContext):
         user = await ensure_registered(message, state)
         if not user:
@@ -1378,20 +1488,25 @@ async def main():
             reply_markup=main_keyboard(),
         )
 
-    @dp.message(F.text == "📅 Ближайшие 7 дней")
+    @dp.message(F.text.in_({BTN_WEEK, f"📅 {BTN_WEEK}"}))
     async def btn_week(message: Message, state: FSMContext):
+        t0 = time.monotonic()
+        logger.info("btn_week start user=%s", message.from_user.id)
         user = await ensure_registered(message, state)
         if not user:
             return
         _, events = load_user_snapshot(user["tg_user_id"])
         today = datetime.now(timezone.utc).date()
         end_date = today + timedelta(days=6)
-        imgs = render_schedule_images(events, today, end_date, "РАСПИСАНИЕ НА НЕДЕЛЮ")
+        imgs = await asyncio.to_thread(render_schedule_images, events, today, end_date, "РАСПИСАНИЕ НА НЕДЕЛЮ")
         period_flights = get_period_clickable_events(events, today, end_date)
         await send_images(bot, message.chat.id, imgs, "week", period_flights, today, end_date)
+        logger.info("btn_week done user=%s elapsed=%.2fs", message.from_user.id, time.monotonic() - t0)
 
-    @dp.message(F.text == "🗓 Текущий месяц")
+    @dp.message(F.text.in_({BTN_CURR_MONTH, f"🗓 {BTN_CURR_MONTH}"}))
     async def btn_curr_month(message: Message, state: FSMContext):
+        t0 = time.monotonic()
+        logger.info("btn_curr_month start user=%s", message.from_user.id)
         user = await ensure_registered(message, state)
         if not user:
             return
@@ -1401,12 +1516,15 @@ async def main():
         last_day = calendar.monthrange(today.year, today.month)[1]
         end_date = today.replace(day=last_day)
         title = f"ПЛАН НА {MONTHS_NOM_UP[today.month]} {today.year}"
-        imgs = render_schedule_images(events, start_date, end_date, title)
+        imgs = await asyncio.to_thread(render_schedule_images, events, start_date, end_date, title)
         period_flights = get_period_clickable_events(events, start_date, end_date)
         await send_images(bot, message.chat.id, imgs, "curr_month", period_flights, start_date, end_date)
+        logger.info("btn_curr_month done user=%s elapsed=%.2fs", message.from_user.id, time.monotonic() - t0)
 
-    @dp.message(F.text == "⏭ Следующий месяц")
+    @dp.message(F.text.in_({BTN_NEXT_MONTH, f"⏭ {BTN_NEXT_MONTH}"}))
     async def btn_next_month(message: Message, state: FSMContext):
+        t0 = time.monotonic()
+        logger.info("btn_next_month start user=%s", message.from_user.id)
         user = await ensure_registered(message, state)
         if not user:
             return
@@ -1419,9 +1537,10 @@ async def main():
         last_day = calendar.monthrange(start_date.year, start_date.month)[1]
         end_date = start_date.replace(day=last_day)
         title = f"ПЛАН НА {MONTHS_NOM_UP[start_date.month]} {start_date.year}"
-        imgs = render_schedule_images(events, start_date, end_date, title)
+        imgs = await asyncio.to_thread(render_schedule_images, events, start_date, end_date, title)
         period_flights = get_period_clickable_events(events, start_date, end_date)
         await send_images(bot, message.chat.id, imgs, "next_month", period_flights, start_date, end_date)
+        logger.info("btn_next_month done user=%s elapsed=%.2fs", message.from_user.id, time.monotonic() - t0)
 
     bg_task = asyncio.create_task(scheduler_loop(bot))
     try:
