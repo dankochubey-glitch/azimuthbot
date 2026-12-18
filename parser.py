@@ -25,7 +25,7 @@ class SkyLCParser:
         self.password = password
         self.workplan_url: Optional[str] = None
         self.client = httpx.AsyncClient(
-            timeout=30.0,
+            timeout=httpx.Timeout(connect=10.0, read=15.0, write=10.0, pool=10.0),
             follow_redirects=True,
             headers={
                 "User-Agent": (
