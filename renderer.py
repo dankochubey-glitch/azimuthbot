@@ -116,6 +116,32 @@ def parse_dt(dt_str: str) -> datetime:
     return datetime.strptime(dt_str[:16], "%Y-%m-%d %H:%M")
 
 
+def safe_parse_dt(dt_str: object) -> Optional[datetime]:
+    if not dt_str:
+        return None
+    s = str(dt_str).strip().replace("T", " ")
+    if len(s) < 16:
+        return None
+    try:
+        return parse_dt(s[:16])
+    except (ValueError, TypeError):
+        return None
+
+
+def has_valid_dt(dt_str: object) -> bool:
+    return safe_parse_dt(dt_str) is not None
+
+
+def _valid_legs(ev: dict) -> List[dict]:
+    legs = ev.get("legs") or []
+    out = [
+        l for l in legs
+        if isinstance(l, dict) and has_valid_dt(l.get("dep")) and has_valid_dt(l.get("arr"))
+    ]
+    out.sort(key=lambda l: str(l.get("dep") or ""))
+    return out
+
+
 def fmt_minutes(total_minutes: int) -> str:
     if total_minutes <= 0:
         return "0м"
@@ -137,15 +163,12 @@ def clean_crew_names(pilots_str: str, my_tab_no: str = "") -> str:
         if my_tab_no and f"({my_tab_no})" in p:
             continue
         p_clean = re.sub(r"\s*\(\d+\)", "", p).strip()
-        if not my_tab_no and "Кочубей" in p_clean:
-            continue
         if p_clean:
             others.append(p_clean)
     return ", ".join(others)
 
 
 def format_bort(bort_str: Optional[str]) -> str:
-    """Оставляет только 5-значные бортовые номера; соседние дубли схлопывает, пустое -> '—'."""
     if not bort_str:
         return "—"
     nums = re.findall(r"(?<!\d)\d{5}(?!\d)", str(bort_str))
@@ -165,9 +188,10 @@ def is_zvh_event(ev: dict) -> bool:
 
 
 def get_event_bounds_utc(ev: dict) -> Tuple[datetime, datetime]:
-    """Возвращает (start_utc, end_utc). Для ЗВХ — полные сутки 00:00–24:00 UTC."""
-    st = parse_dt(ev["plan_start"])
-    en = parse_dt(ev["plan_end"] or ev["plan_start"])
+    st = safe_parse_dt(ev.get("plan_start"))
+    if st is None:
+        raise ValueError(f"Invalid plan_start for event {ev.get('uid')}")
+    en = safe_parse_dt(ev.get("plan_end")) or st
     if is_zvh_event(ev):
         day_start = st.replace(hour=0, minute=0)
         end_ref = (en - timedelta(minutes=1)).date() if en > st else st.date()
@@ -221,18 +245,21 @@ def _wrap_route_lines(
 
 
 def is_multiday_trip(ev: dict) -> bool:
-    if ev.get("plan_type") != 1 or not ev.get("plan_start") or not ev.get("plan_end"):
+    if ev.get("plan_type") != 1:
         return False
-    st = parse_dt(ev["plan_start"])
-    en = parse_dt(ev["plan_end"])
+    st = safe_parse_dt(ev.get("plan_start"))
+    en = safe_parse_dt(ev.get("plan_end"))
+    if st is None or en is None:
+        return False
     dur_mins = max(0, int((en - st).total_seconds() // 60))
     return dur_mins >= 24 * 60
 
 
 def get_trip_dates(ev: dict) -> List[date]:
-    """Возвращает все календарные даты UTC, которые занимает событие."""
-    st = parse_dt(ev["plan_start"])
-    en = parse_dt(ev["plan_end"] or ev["plan_start"])
+    st = safe_parse_dt(ev.get("plan_start"))
+    if st is None:
+        return []
+    en = safe_parse_dt(ev.get("plan_end")) or st
     if not is_multiday_trip(ev):
         return [st.date()]
 
@@ -258,7 +285,6 @@ def _split_leg_points(route_str: str) -> Tuple[str, str]:
 
 
 def _chain_legs_route(legs: List[dict]) -> str:
-    """Склеивает последовательность легов за день в читаемую цепочку (МИНВОДЫ → САРАНСК → ПУЛКОВО)."""
     if not legs:
         return ""
     segments: List[List[str]] = []
@@ -276,29 +302,33 @@ def _chain_legs_route(legs: List[dict]) -> str:
 
 
 def _compute_day_legs_metrics(day_legs: List[dict]) -> Tuple[int, int]:
-    """Считает полётное и межрейсовую стоянку (внутри одного дня) по чистому времени сайта."""
     flight_mins = 0
     ground_mins = 0
-    for idx, leg in enumerate(day_legs):
-        dep_dt = parse_dt(leg["dep"])
-        arr_dt = parse_dt(leg["arr"])
+    prev_arr: Optional[datetime] = None
+    for leg in day_legs:
+        dep_dt = safe_parse_dt(leg.get("dep"))
+        arr_dt = safe_parse_dt(leg.get("arr"))
+        if dep_dt is None or arr_dt is None:
+            continue
         flight_mins += max(0, int((arr_dt - dep_dt).total_seconds() // 60))
-        if idx > 0:
-            prev_arr = parse_dt(day_legs[idx - 1]["arr"])
+        if prev_arr is not None:
             ground_mins += max(0, int((dep_dt - prev_arr).total_seconds() // 60))
+        prev_arr = arr_dt
     return flight_mins, ground_mins
 
 
 def _infer_layover_info(ev: dict, target_date: date) -> Tuple[str, Optional[int], str]:
-    """Определяет город эстафеты, её длительность и интервал по легам командировки."""
-    legs = sorted(ev.get("legs") or [], key=lambda l: l.get("dep", ""))
+    legs = _valid_legs(ev)
     if not legs:
         return "", None, ""
 
     prev_leg = None
     next_leg = None
     for leg in legs:
-        dep_d = parse_dt(leg["dep"]).date()
+        dep_dt = safe_parse_dt(leg.get("dep"))
+        if dep_dt is None:
+            continue
+        dep_d = dep_dt.date()
         if dep_d < target_date:
             prev_leg = leg
         elif dep_d > target_date and next_leg is None:
@@ -311,10 +341,11 @@ def _infer_layover_info(ev: dict, target_date: date) -> Tuple[str, Optional[int]
     if prev_leg:
         _, city = _split_leg_points(prev_leg.get("route") or "")
         if next_leg:
-            p_arr = parse_dt(prev_leg["arr"])
-            n_dep = parse_dt(next_leg["dep"])
-            layover_mins = max(0, int((n_dep - p_arr).total_seconds() // 60))
-            layover_span = f"{p_arr.strftime('%d.%m %H:%M')} — {n_dep.strftime('%d.%m %H:%M')}"
+            p_arr = safe_parse_dt(prev_leg.get("arr"))
+            n_dep = safe_parse_dt(next_leg.get("dep"))
+            if p_arr and n_dep:
+                layover_mins = max(0, int((n_dep - p_arr).total_seconds() // 60))
+                layover_span = f"{p_arr.strftime('%d.%m %H:%M')} — {n_dep.strftime('%d.%m %H:%M')}"
     return city, layover_mins, layover_span
 
 
@@ -330,7 +361,6 @@ def _passenger_flag(legs: List[dict]) -> Optional[str]:
 
 
 def format_comment_note(comment: str) -> Tuple[str, bool]:
-    """Возвращает (читаемый текст примечания, флаг еженедельного отдыха 42ч)."""
     c = (comment or "").strip()
     if not c:
         return "", False
@@ -342,10 +372,9 @@ def format_comment_note(comment: str) -> Tuple[str, bool]:
 
 
 def compute_rest_between_events(all_events: Dict[str, dict]) -> Dict[str, int]:
-    """Чистый интервал (в минутах) от окончания одного события до начала следующего (ЗВХ = 00:00–24:00 UTC)."""
     work_events: List[Tuple[datetime, datetime, str]] = []
     for ev in all_events.values():
-        if not ev.get("plan_start") or not ev.get("plan_end"):
+        if not has_valid_dt(ev.get("plan_start")) or not has_valid_dt(ev.get("plan_end")):
             continue
         if ev.get("plan_type") in (4, 14):
             continue
@@ -368,11 +397,10 @@ def compute_rest_between_events(all_events: Dict[str, dict]) -> Dict[str, int]:
 def get_period_clickable_events(
     all_events: Dict[str, dict], start_date: date, end_date: date
 ) -> List[dict]:
-    """Возвращает уникальные рейсы и командировки (plan_type == 1), попадающие в период."""
     result: List[dict] = []
     seen = set()
     sorted_events = sorted(
-        [ev for ev in all_events.values() if ev.get("plan_start") and ev.get("plan_type") == 1],
+        [ev for ev in all_events.values() if has_valid_dt(ev.get("plan_start")) and ev.get("plan_type") == 1],
         key=lambda x: x["plan_start"],
     )
     for ev in sorted_events:
@@ -385,10 +413,9 @@ def get_period_clickable_events(
 
 
 def build_day_groups(all_events: Dict[str, dict], start_date: date, end_date: date) -> List[dict]:
-    """Группирует события по календарным дням UTC (одна дата — один блок, внутри 1 или более карточек)."""
     rest_after_map = compute_rest_between_events(all_events)
     sorted_events = sorted(
-        [ev for ev in all_events.values() if ev.get("plan_start")],
+        [ev for ev in all_events.values() if has_valid_dt(ev.get("plan_start"))],
         key=lambda x: x["plan_start"],
     )
 
@@ -419,8 +446,8 @@ def build_day_groups(all_events: Dict[str, dict], start_date: date, end_date: da
                 if curr in t_days:
                     day_idx = t_days.index(curr) + 1
                     total_days = len(t_days)
-                    all_legs = sorted(ev.get("legs") or [], key=lambda l: l.get("dep", ""))
-                    day_legs = [l for l in all_legs if parse_dt(l["dep"]).date() == curr]
+                    all_legs = _valid_legs(ev)
+                    day_legs = [l for l in all_legs if safe_parse_dt(l.get("dep")).date() == curr]
 
                     sort_key = day_legs[0]["dep"] if day_legs else (
                         ev["plan_start"] if day_idx == 1 else f"{curr.isoformat()} 00:00"
@@ -469,7 +496,7 @@ def build_day_groups(all_events: Dict[str, dict], start_date: date, end_date: da
                         "event": ev,
                         "trip_day": 1,
                         "trip_total": 1,
-                        "day_legs": sorted(ev.get("legs") or [], key=lambda l: l.get("dep", "")),
+                        "day_legs": _valid_legs(ev),
                         "block_start": st,
                         "block_end": en,
                         "sort_key": st.strftime("%Y-%m-%d %H:%M"),
@@ -514,7 +541,12 @@ def build_day_groups(all_events: Dict[str, dict], start_date: date, end_date: da
                 "items": [{"kind": "vacation", "event": covering_vacation}],
             })
         else:
-            last_arr_dt = parse_dt(arrivals_today[-1]["plan_end"]) if arrivals_today else None
+            last_arr_dt = (
+                safe_parse_dt(arrivals_today[-1].get("plan_end"))
+                or safe_parse_dt(arrivals_today[-1].get("plan_start"))
+                if arrivals_today
+                else None
+            )
             groups.append({
                 "date": curr,
                 "kind": "rest",
