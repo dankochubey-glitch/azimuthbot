@@ -13,6 +13,7 @@ logger = logging.getLogger(__name__)
 BASE_URL = "https://links.azimuth.ru"
 DEFAULT_WORKPLAN_URL = f"{BASE_URL}/workplan/sm-46"
 DETAILS_URL = f"{BASE_URL}/workplan/view-1/ajax-1"
+CYR_TO_LAT = str.maketrans("АВЕКМНОРСТУХ", "ABEKMHOPCTYX")
 
 
 class SkyLCAuthError(Exception):
@@ -25,7 +26,7 @@ class SkyLCParser:
         self.password = password
         self.workplan_url: Optional[str] = None
         self.client = httpx.AsyncClient(
-            timeout=httpx.Timeout(connect=10.0, read=15.0, write=10.0, pool=10.0),
+            timeout=httpx.Timeout(connect=10.0, read=25.0, write=10.0, pool=10.0),
             follow_redirects=True,
             headers={
                 "User-Agent": (
@@ -39,14 +40,66 @@ class SkyLCParser:
     async def close(self):
         await self.client.aclose()
 
-    async def login(self) -> None:
-        resp = await self.client.get(f"{BASE_URL}/")
-        resp.raise_for_status()
+    @staticmethod
+    def _is_login_page(text: str) -> bool:
+        return 'id="form_login"' in text or 'name="username"' in text
 
+    @staticmethod
+    def _normalize_plan_dt(raw_val: object) -> str:
+        if raw_val is None:
+            return ""
+        s = str(raw_val).strip()
+        if not s:
+            return ""
+        s_iso = s.replace("T", " ")
+        if len(s_iso) >= 16:
+            cand = s_iso[:16]
+            try:
+                return datetime.strptime(cand, "%Y-%m-%d %H:%M").strftime("%Y-%m-%d %H:%M")
+            except ValueError:
+                pass
+        m = re.match(r"^(\d{2})[.\-](\d{2})[.\-](\d{4})\s+(\d{2}:\d{2})", s)
+        if m:
+            d_s, mo_s, y_s, hm_s = m.groups()
+            try:
+                return datetime.strptime(f"{y_s}-{mo_s}-{d_s} {hm_s}", "%Y-%m-%d %H:%M").strftime("%Y-%m-%d %H:%M")
+            except ValueError:
+                pass
+        return ""
+
+    @staticmethod
+    def _normalize_flight_no(s: str) -> str:
+        if not s:
+            return ""
+        return re.sub(r"\b[АA]4\d{3,5}\b", lambda m: m.group(0).translate(CYR_TO_LAT), s)
+
+    async def _request_with_retry(self, method: str, url: str, retries: int = 1, **kwargs) -> httpx.Response:
+        last_exc: Optional[Exception] = None
+        for attempt in range(retries + 1):
+            try:
+                resp = await self.client.request(method, url, **kwargs)
+                if resp.status_code in (502, 503, 504) and attempt < retries:
+                    logger.warning("HTTP %s for %s (%d/%d)", resp.status_code, url, attempt + 1, retries + 1)
+                    await asyncio.sleep(1.5 * (attempt + 1))
+                    continue
+                resp.raise_for_status()
+                return resp
+            except (httpx.TimeoutException, httpx.ConnectError, httpx.RemoteProtocolError) as exc:
+                last_exc = exc
+                if attempt < retries:
+                    logger.warning("%s for %s (%d/%d)", type(exc).__name__, url, attempt + 1, retries + 1)
+                    await asyncio.sleep(1.5 * (attempt + 1))
+                    continue
+                raise
+        raise last_exc  # pragma: no cover
+
+    async def login(self) -> None:
+        resp = await self._request_with_retry("GET", f"{BASE_URL}/", retries=1)
         soup = BeautifulSoup(resp.text, "html.parser")
         form = soup.find("form", {"name": "login"})
         if not form:
-            await self._resolve_workplan_url()
+            if "/workplan" in str(resp.url) and not self._is_login_page(resp.text):
+                self.workplan_url = str(resp.url).split("?")[0]
             return
 
         payload: Dict[str, str] = {}
@@ -63,27 +116,24 @@ class SkyLCParser:
                 payload[name] = inp.get("value", "")
 
         files = {k: (None, v) for k, v in payload.items()}
-        post_resp = await self.client.post(f"{BASE_URL}/", files=files)
-        post_resp.raise_for_status()
+        post_resp = await self._request_with_retry("POST", f"{BASE_URL}/", retries=1, files=files)
 
         if 'name="login"' in post_resp.text and 'id="form_login"' in post_resp.text:
             raise SkyLCAuthError("Неверный логин или пароль от SkyLC.")
 
-        if "/workplan" in str(post_resp.url):
+        if "/workplan" in str(post_resp.url) and not self._is_login_page(post_resp.text):
             self.workplan_url = str(post_resp.url).split("?")[0]
-        else:
-            await self._resolve_workplan_url()
 
     async def _resolve_workplan_url(self) -> str:
         if self.workplan_url:
             return self.workplan_url
         try:
-            resp = await self.client.get(f"{BASE_URL}/workplan/")
-            if resp.status_code == 200 and "/workplan" in str(resp.url):
+            resp = await self._request_with_retry("GET", f"{BASE_URL}/workplan/", retries=0)
+            if "/workplan" in str(resp.url) and not self._is_login_page(resp.text):
                 self.workplan_url = str(resp.url).split("?")[0]
                 return self.workplan_url
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Failed to resolve workplan URL: %s: %s", type(exc).__name__, exc)
         self.workplan_url = DEFAULT_WORKPLAN_URL
         return self.workplan_url
 
@@ -94,14 +144,15 @@ class SkyLCParser:
             "dateFrom": date_str,
             "time_type": "UTC",
         }
-        resp = await self.client.post(target_url, data=data)
-        resp.raise_for_status()
+        resp = await self._request_with_retry("POST", target_url, retries=1, data=data)
 
-        if 'id="form_login"' in resp.text or 'name="username"' in resp.text:
+        if self._is_login_page(resp.text):
+            self.workplan_url = None
             await self.login()
             target_url = await self._resolve_workplan_url()
-            resp = await self.client.post(target_url, data=data)
-            resp.raise_for_status()
+            resp = await self._request_with_retry("POST", target_url, retries=1, data=data)
+            if self._is_login_page(resp.text):
+                raise SkyLCAuthError("Сессия SkyLC истекла или не удалось авторизоваться.")
 
         return resp.text
 
@@ -120,7 +171,6 @@ class SkyLCParser:
 
     @staticmethod
     def _normalize_leg_route(raw_leg_route: str) -> str:
-        # Сохраняем дефисы внутри названий (ПУЛКОВО-1, КРАСНДАР-2, РОСТОВ-НА-ДОНУ)
         text = re.sub(r"\s+[-–—/]\s+", " → ", raw_leg_route.strip())
         text = re.sub(r"\s+", " ", text).strip()
         return text
@@ -140,12 +190,10 @@ class SkyLCParser:
     @staticmethod
     def _is_passenger_purpose(purpose_raw: str) -> bool:
         p = re.sub(r"\s+", " ", (purpose_raw or "")).strip().upper()
-        # В OpenSky кириллица: "П" = пассажиром (DH), "Р" (визуально похоже на лат. "P") = рейсовый/регулярный
         return p == "П" or p.startswith("ПАСС")
 
     @classmethod
     def _extract_modal_comment(cls, soup: BeautifulSoup) -> str:
-        """Извлекает поле 'Комментарий' / 'Примечание' из модального окна OpenSky."""
         junk_markers = (
             "щелкните по строке",
             "щёлкните по строке",
@@ -177,13 +225,11 @@ class SkyLCParser:
                 return cls._clean_text(v)
             return cls._clean_text(el.get_text(" ", strip=True))
 
-        # 1. Любой <textarea>
         for ta in soup.find_all("textarea"):
             val = _read_el_value(ta)
             if _is_valid_comment(val):
                 return val
 
-        # 2. <input> с name/id, похожим на comment / комментар
         for inp in soup.find_all("input"):
             key = f"{inp.get('name') or ''} {inp.get('id') or ''}".lower()
             if "comment" in key or "комментар" in key or "примечан" in key:
@@ -191,7 +237,6 @@ class SkyLCParser:
                 if _is_valid_comment(val):
                     return val
 
-        # 3. Заголовок "Комментарий" / "Примечание" -> соседний элемент (или сосед родителя)
         for tag in soup.find_all(["label", "div", "span", "p", "th", "td", "b", "strong", "h4", "h5"]):
             lbl = cls._clean_text(tag.get_text(" ", strip=True)).lower().rstrip(": ")
             if lbl not in ("комментарий", "примечание"):
@@ -219,19 +264,6 @@ class SkyLCParser:
         route_pairs: Optional[List[str]] = None,
         plan_start_utc: str = "",
     ) -> Tuple[Optional[int], Optional[int], List[dict], str]:
-        """Парсит HTML модального окна 'Дополнительная информация' (/workplan/view-1/ajax-1).
-
-        Точная структура колонок OpenSky:
-          0: №
-          1: Тип ВС (например, RRJ-95)
-          2: № рейса (например, A46039)
-          3: Маршрут (например, МИНВОДЫ - САРАНСК)
-          4: Дата и время вылета (DD-MM-YYYY HH:MM)
-          5: Дата и время прилета (DD-MM-YYYY HH:MM)
-          6: Цель полета ("Р" = регулярный / "П" = пассажиром)
-          7: Полетное задание ("ПЗ не найдено" / номер)
-          8: Кнопка "i"
-        """
         soup = BeautifulSoup(details_html, "html.parser")
         modal_comment = cls._extract_modal_comment(soup)
 
@@ -250,7 +282,7 @@ class SkyLCParser:
                 continue
 
             ac_type = cls._clean_text(tds[1].get_text(" ", strip=True)) if len(tds) > 1 else ""
-            flight_no = cls._clean_text(tds[2].get_text(" ", strip=True)) if len(tds) > 2 else ""
+            flight_no = cls._normalize_flight_no(cls._clean_text(tds[2].get_text(" ", strip=True))) if len(tds) > 2 else ""
             route_cell = cls._clean_text(tds[3].get_text(" ", strip=True)) if len(tds) > 3 else ""
             purpose = cls._clean_text(tds[6].get_text(" ", strip=True)) if len(tds) > 6 else ""
             pz_text = cls._clean_text(tds[7].get_text(" ", strip=True)) if len(tds) > 7 else ""
@@ -262,11 +294,11 @@ class SkyLCParser:
 
         raw_rows.sort(key=lambda x: x[0])
 
-        # Автоматическая поправка часового пояса, если сервер вернул не UTC
         tz_offset = timedelta(0)
-        if plan_start_utc and len(plan_start_utc) >= 16:
+        norm_st_utc = cls._normalize_plan_dt(plan_start_utc)
+        if norm_st_utc:
             try:
-                st_utc = datetime.strptime(plan_start_utc[:16], "%Y-%m-%d %H:%M")
+                st_utc = datetime.strptime(norm_st_utc, "%Y-%m-%d %H:%M")
                 diff = raw_rows[0][0] - st_utc
                 if abs(diff) <= timedelta(hours=14) and int(diff.total_seconds()) % 1800 == 0:
                     tz_offset = diff
@@ -335,8 +367,10 @@ class SkyLCParser:
         route_pairs = self._build_route_leg_pairs(event.get("route") or "")
 
         async def _do_request():
-            resp = await self.client.post(DETAILS_URL, data=payload)
-            resp.raise_for_status()
+            resp = await self._request_with_retry("POST", DETAILS_URL, retries=0, data=payload)
+            if self._is_login_page(resp.text):
+                logger.warning("Получена страница входа вместо деталей рейса id_para=%s", id_para)
+                return
             f_mins, g_mins, legs, modal_comment = self._parse_flight_details_html(
                 resp.text,
                 route_pairs=route_pairs,
@@ -364,7 +398,8 @@ class SkyLCParser:
                 await _do_request()
         except Exception as exc:
             logger.warning(
-                "Не удалось загрузить детали рейса id_para=%s: %s", id_para, exc
+                "Не удалось загрузить детали рейса id_para=%s: %s: %s",
+                id_para, type(exc).__name__, exc,
             )
         return event
 
@@ -460,15 +495,18 @@ class SkyLCParser:
         return text
 
     def _normalize_item(self, raw: dict, asterisk_ids: set) -> dict:
-        plan_type = int(raw.get("plan_type") or 0)
-        plan_id = str(raw.get("plan_id") or "")
+        try:
+            plan_type = int(raw.get("plan_type") or 0)
+        except (ValueError, TypeError):
+            plan_type = 0
+        plan_id = str(raw.get("plan_id") or "").strip()
         uid = f"{plan_type}_{plan_id}"
 
         raw_route = self._clean_text(raw.get("flight_route"))
         clean_route = re.sub(r"\s*\[(прил\.|до)\s+.*?\]$", "", raw_route).strip()
         clean_route = clean_route.replace(" / ", " → ")
 
-        title = self._clean_text(raw.get("flight_no"))
+        title = self._normalize_flight_no(self._clean_text(raw.get("flight_no")))
         plane_type = self._clean_text(raw.get("plane_type"))
         bort = self._clean_text(raw.get("bort_numbers"))
         pilots = self._clean_text(raw.get("pilots"))
@@ -478,12 +516,12 @@ class SkyLCParser:
             "uid": uid,
             "plan_type": plan_type,
             "plan_id": plan_id,
-            "tab_no": str(raw.get("tab_no") or ""),
+            "tab_no": str(raw.get("tab_no") or "").strip(),
             "id_para": raw.get("id_para"),
-            "min_para_date_local": raw.get("min_para_date_local") or raw.get("min_para_date_utc"),
-            "plan_date": raw.get("plan_date") or "",
-            "plan_start": (raw.get("plan_start") or "")[:16],
-            "plan_end": (raw.get("plan_end") or "")[:16],
+            "min_para_date_local": raw.get("min_para_date_local") or raw.get("min_para_date_utc") or "",
+            "plan_date": str(raw.get("plan_date") or ""),
+            "plan_start": self._normalize_plan_dt(raw.get("plan_start")),
+            "plan_end": self._normalize_plan_dt(raw.get("plan_end")),
             "is_early": bool(raw.get("is_early")),
             "title": title,
             "route": clean_route,
@@ -499,10 +537,15 @@ class SkyLCParser:
             "comment_parsed": False,
         }
 
-    async def fetch_two_months(self, base_date: Optional[date] = None) -> Dict[str, dict]:
+    async def fetch_two_months(
+        self,
+        base_date: Optional[date] = None,
+        enrich_min_date: Optional[date] = None,
+    ) -> Dict[str, dict]:
+        await self.login()
+
         today = base_date or datetime.now(timezone.utc).date()
         first_curr = today.replace(day=1)
-
         if first_curr.month == 12:
             first_next = first_curr.replace(year=first_curr.year + 1, month=1)
         else:
@@ -515,14 +558,38 @@ class SkyLCParser:
             raw_items = self._extract_tablet_json(page_html)
             for raw in raw_items:
                 norm = self._normalize_item(raw, asterisk_ids)
+                if not norm["plan_id"]:
+                    logger.warning(
+                        "Skip event without plan_id: type=%s title=%r route=%r raw_start=%r",
+                        norm["plan_type"], norm["title"], norm["route"], raw.get("plan_start"),
+                    )
+                    continue
+                if not norm["plan_start"]:
+                    logger.warning(
+                        "Skip event without valid plan_start: uid=%s title=%r route=%r raw_start=%r raw_end=%r pilots=%r bort=%r",
+                        norm["uid"], norm["title"], norm["route"],
+                        raw.get("plan_start"), raw.get("plan_end"),
+                        norm["pilots"], norm["bort"],
+                    )
+                    continue
+                if norm["uid"] in events:
+                    events[norm["uid"]]["has_asterisk"] = (
+                        events[norm["uid"]]["has_asterisk"] or norm["has_asterisk"]
+                    )
+                    logger.warning("Duplicate uid=%s across months/rows; keeping first valid", norm["uid"])
+                    continue
                 events[norm["uid"]] = norm
 
-        sem = asyncio.Semaphore(5)
-        tasks = [
-            self.enrich_single_event(ev, sem)
-            for ev in events.values()
-            if ev.get("plan_type") == 1
-        ]
+        sem = asyncio.Semaphore(2)
+        tasks = []
+        for ev in events.values():
+            if ev.get("plan_type") != 1:
+                continue
+            if enrich_min_date is not None:
+                ev_end = (ev.get("plan_end") or ev.get("plan_start") or "")[:10]
+                if ev_end and ev_end < enrich_min_date.isoformat():
+                    continue
+            tasks.append(self.enrich_single_event(ev, sem))
         if tasks:
             await asyncio.gather(*tasks)
 
