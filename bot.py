@@ -31,7 +31,6 @@ from aiogram.types import (
     ReplyKeyboardMarkup,
 )
 from dotenv import load_dotenv
-
 from parser import SkyLCAuthError, SkyLCParser
 from renderer import (
     clean_crew_names,
