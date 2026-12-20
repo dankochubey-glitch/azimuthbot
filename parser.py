@@ -2529,7 +2529,3 @@ async def main():
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
-```[cite: 25]
-
-Перезапусти бота и нажми **«Проверить сейчас»** — в логах появится строка `Briefing parsed user=... found=True items=...`.
